@@ -1,0 +1,6 @@
+target/
+*.log
+config.json
+config.json.tmp
+.idea/
+*.iml

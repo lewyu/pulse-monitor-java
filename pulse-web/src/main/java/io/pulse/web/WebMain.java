@@ -1,0 +1,392 @@
+package io.pulse.web;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import io.pulse.collector.Engine;
+import io.pulse.core.AlertEngine;
+import io.pulse.core.Config;
+import io.pulse.core.Http;
+import io.pulse.core.Json;
+import io.pulse.core.M;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Executors;
+
+/**
+ * Web 层入口：配置 + 告警 + SSE + 静态面板。
+ *
+ * <p>数据来源两种：
+ * <ul>
+ *   <li>分离部署（默认）：采集器 POST /api/ingest 推过来；</li>
+ *   <li>内嵌采集（--embedded）：本进程内起一个 Engine，单机双击即可用。</li>
+ * </ul>
+ */
+public final class WebMain {
+
+    private static String token = "";
+    private static Hub hub;
+    private static SseHub sse;
+
+    public static void main(String[] args) throws Exception {
+        String host = "127.0.0.1";
+        int port = 8777;
+        boolean open = false;
+        boolean embedded = false;
+        String configPath = System.getenv().getOrDefault("PULSE_CONFIG", "config.json");
+        token = System.getenv().getOrDefault("PULSE_TOKEN", "");
+
+        for (int i = 0; i < args.length; i++) {
+            switch (args[i]) {
+                case "--host" -> host = args[++i];
+                case "--port" -> port = Integer.parseInt(args[++i]);
+                case "--open" -> open = true;
+                case "--embedded" -> embedded = true;
+                case "--config" -> configPath = args[++i];
+                case "--token" -> token = args[++i];
+                case "-h", "--help" -> {
+                    printHelp();
+                    return;
+                }
+                default -> {
+                    System.err.println("未知参数: " + args[i]);
+                    printHelp();
+                    System.exit(2);
+                }
+            }
+        }
+
+        Config config = new Config(Path.of(configPath));
+        CONFIG = config;
+        sse = new SseHub();
+        Engine engine = embedded ? new Engine() : null;
+        if (engine != null) {
+            engine.setInterval(config.interval());
+            engine.setExclude(config.exclude());
+        }
+        final Engine engineRef = engine;
+        hub = new Hub(config, sse, engine == null ? null : engine::processes);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress(host, port), 128);
+        server.setExecutor(Executors.newFixedThreadPool(16, r -> {
+            Thread t = new Thread(r, "pulse-http");
+            t.setDaemon(true);
+            return t;
+        }));
+        server.createContext("/", WebMain::dispatch);
+        server.start();
+
+        if (engineRef != null) {
+            startEmbedded(engineRef, config);
+        }
+
+        String shownHost = host.equals("0.0.0.0") || host.equals("::") ? "127.0.0.1" : host;
+        String url = "http://" + shownHost + ":" + port;
+        System.out.printf("[pulse-web] 面板已启动 -> %s%n", url);
+        System.out.printf("[pulse-web] 数据模式：%s%n", embedded ? "内嵌采集（单进程）" : "等待采集器推送 /api/ingest");
+        System.out.printf("[pulse-web] 配置文件：%s%s%n", Path.of(configPath).toAbsolutePath(),
+                token.isBlank() ? "" : "（已启用口令）");
+
+        if (open) {
+            try {
+                java.awt.Desktop.getDesktop().browse(URI.create(url));
+            } catch (Exception e) {
+                System.out.println("[pulse-web] 自动打开浏览器失败，请手动访问上面的地址");
+            }
+        }
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            if (engineRef != null) {
+                engineRef.stop();
+            }
+            sse.shutdown();
+            server.stop(0);
+        }));
+    }
+
+    /** 内嵌模式：把采样结果喂给 Hub，同时跟随配置文件里的采样间隔。 */
+    private static void startEmbedded(Engine engine, Config config) {
+        engine.start();
+        Thread feeder = new Thread(() -> {
+            long lastVersion = -1;
+            double lastInterval = config.interval();
+            while (true) {
+                try {
+                    if (config.interval() != lastInterval) {
+                        lastInterval = config.interval();
+                        engine.setInterval(lastInterval);
+                    }
+                    Map<String, Object> snap = engine.snapshot();
+                    long version = engine.version();
+                    if (snap != null && version != lastVersion) {
+                        lastVersion = version;
+                        hub.ingest(snap, "127.0.0.1");
+                    }
+                    Thread.sleep(120);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                } catch (Throwable t) {
+                    System.err.println("[pulse-web] 内嵌采集异常: " + t);
+                }
+            }
+        }, "pulse-feeder");
+        feeder.setDaemon(true);
+        feeder.start();
+    }
+
+    // ------------------------------------------------------------------ 路由
+
+    private static void dispatch(HttpExchange exchange) throws IOException {
+        String path = exchange.getRequestURI().getPath();
+        try {
+            if (path.startsWith("/api")) {
+                if (!token.isBlank() && !token.equals(tokenOf(exchange))) {
+                    Http.error(exchange, 401, "unauthorized");
+                    return;
+                }
+                routeApi(exchange, path);
+                return;
+            }
+            serveStatic(exchange, path);
+        } catch (Exception e) {
+            System.err.println("[pulse-web] " + path + " 处理失败: " + e);
+            Http.error(exchange, 500, e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+    }
+
+    private static String tokenOf(HttpExchange exchange) {
+        String header = exchange.getRequestHeaders().getFirst("x-token");
+        if (header != null && !header.isBlank()) {
+            return header;
+        }
+        return Http.query(exchange.getRequestURI()).getOrDefault("token", "");
+    }
+
+    private static void routeApi(HttpExchange exchange, String path) throws IOException {
+        String method = exchange.getRequestMethod();
+        switch (path) {
+            case "/api/health" -> Http.sendJson(exchange, 200, health());
+            case "/api/snapshot" -> {
+                Map<String, Object> snap = hub.snapshot();
+                if (snap == null) {
+                    Http.error(exchange, 503, "正在等待采集数据，请稍候");
+                    return;
+                }
+                Http.sendJson(exchange, 200, snap);
+            }
+            case "/api/stream" -> sse.handle(exchange);
+            case "/api/history" -> {
+                Map<String, String> q = Http.query(exchange.getRequestURI());
+                String name = q.getOrDefault("name", "__system__");
+                int limit = (int) M.l(q.getOrDefault("limit", "180"), 180);
+                Http.sendJson(exchange, 200, M.of("name", name, "points", hub.history(name, limit)));
+            }
+            case "/api/service" -> serviceDetail(exchange);
+            case "/api/config" -> {
+                if ("POST".equals(method)) {
+                    Map<String, Object> patch = Http.jsonBody(exchange);
+                    Http.sendJson(exchange, 200, CONFIG.update(patch));
+                } else {
+                    Http.sendJson(exchange, 200, CONFIG.data());
+                }
+            }
+            case "/api/watch" -> {
+                Map<String, Object> body = Http.jsonBody(exchange);
+                Http.sendJson(exchange, 200, addWatch(body));
+            }
+            case "/api/mute" -> Http.sendJson(exchange, 200, mute(exchange));
+            case "/api/ingest" -> {
+                if (!"POST".equals(method)) {
+                    Http.error(exchange, 405, "只支持 POST");
+                    return;
+                }
+                Map<String, Object> raw = Http.jsonBody(exchange);
+                if (raw.get("services") == null) {
+                    Http.error(exchange, 400, "缺少 services 字段");
+                    return;
+                }
+                String remote = exchange.getRemoteAddress() == null ? null
+                        : exchange.getRemoteAddress().getAddress().getHostAddress();
+                Map<String, Object> full = hub.ingest(raw, remote);
+                Http.sendJson(exchange, 200, M.of("ok", true, "ts", full.get("ts"), "version", hub.version()));
+            }
+            default -> {
+                if (path.startsWith("/api/watch/") && "DELETE".equals(method)) {
+                    String name = java.net.URLDecoder.decode(
+                            path.substring("/api/watch/".length()), StandardCharsets.UTF_8);
+                    Http.sendJson(exchange, 200, removeWatch(name));
+                    return;
+                }
+                Http.error(exchange, 404, "接口不存在: " + path);
+            }
+        }
+    }
+
+    private static Config CONFIG;
+
+    private static Map<String, Object> health() {
+        Map<String, Object> snap = hub.snapshot();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("version", hub.version());
+        out.put("has_data", snap != null);
+        out.put("source", snap == null ? "" : M.s(snap.get("source"), ""));
+        out.put("hosts", hub.hostNames());
+        out.put("sse_clients", sse.size());
+        out.put("error", snap == null ? "" : M.s(snap.get("error"), ""));
+        return out;
+    }
+
+    private static void serviceDetail(HttpExchange exchange) throws IOException {
+        Map<String, String> q = Http.query(exchange.getRequestURI());
+        String name = q.getOrDefault("name", "");
+        Map<String, Object> snap = hub.snapshot();
+        if (snap == null) {
+            Http.error(exchange, 503, "数据尚未就绪");
+            return;
+        }
+        if (name.isBlank()) {
+            Http.error(exchange, 400, "name 不能为空");
+            return;
+        }
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> services = (List<Map<String, Object>>) snap.get("services");
+        Map<String, Object> svc = services.stream()
+                .filter(s -> name.equals(M.s(s.get("name"), "")))
+                .findFirst().orElse(null);
+        if (svc == null) {
+            Http.error(exchange, 404, "未找到该服务");
+            return;
+        }
+        Http.sendJson(exchange, 200, M.of("service", svc, "processes", hub.processes(name)));
+    }
+
+    private static Map<String, Object> addWatch(Map<String, Object> body) {
+        String name = M.s(body.get("name"), "").trim();
+        if (name.isEmpty()) {
+            return M.of("ok", false, "detail", "name 不能为空");
+        }
+        List<Object> watch = new ArrayList<>();
+        for (Map<String, Object> w : CONFIG.watch()) {
+            if (!name.equals(M.s(w.get("name"), ""))) {
+                watch.add(w);
+            }
+        }
+        Map<String, Object> entry = M.of("name", name);
+        for (String f : new String[]{"cpu", "mem_mb"}) {
+            Object v = body.get(f);
+            if (v != null && !"".equals(v)) {
+                entry.put(f, M.d(v, 0));
+            }
+        }
+        watch.add(entry);
+        Map<String, Object> updated = CONFIG.update(M.of("watch", watch));
+        return M.of("ok", true, "watch", updated.get("watch"));
+    }
+
+    private static Map<String, Object> removeWatch(String name) {
+        List<Object> watch = new ArrayList<>();
+        for (Map<String, Object> w : CONFIG.watch()) {
+            if (!name.equals(M.s(w.get("name"), ""))) {
+                watch.add(w);
+            }
+        }
+        Map<String, Object> updated = CONFIG.update(M.of("watch", watch));
+        return M.of("ok", true, "watch", updated.get("watch"));
+    }
+
+    private static Map<String, Object> mute(HttpExchange exchange) throws IOException {
+        Map<String, Object> payload = Http.jsonBody(exchange);
+        boolean forever = M.b(payload.get("forever"), false);
+        double minutes = M.d(payload.get("minutes"), 0);
+        if (Double.isNaN(minutes)) {
+            minutes = 0;
+        }
+        AlertEngine.MuteResult res = hub.alerts().setMute(minutes, forever);
+        double now = System.currentTimeMillis() / 1000.0;
+        return M.of(
+                "ok", true,
+                "mute_until", res.until(),
+                "muted", res.until() > now,
+                "forever", res.until() > now && res.until() - now >= Config.MUTE_FOREVER_MIN,
+                "remain_seconds", Math.max(0, (long) (res.until() - now)),
+                "suppressed", res.restored());
+    }
+
+    // ------------------------------------------------------------------ 静态资源
+
+    private static void serveStatic(HttpExchange exchange, String path) {
+        String rel = path.equals("/") ? "index.html"
+                : path.equals("/favicon.ico") ? "favicon.svg"
+                : path.startsWith("/static/") ? path.substring("/static/".length())
+                : null;
+        if (rel == null || rel.contains("..")) {
+            Http.error(exchange, 404, "not found");
+            return;
+        }
+        String contentType = contentType(rel);
+        try (InputStream in = WebMain.class.getResourceAsStream("/static/" + rel)) {
+            if (in == null) {
+                Http.error(exchange, 404, "not found");
+                return;
+            }
+            byte[] body = in.readAllBytes();
+            String cache = rel.endsWith(".html") ? "no-cache" : "public, max-age=60";
+            exchange.getResponseHeaders().set("Content-Type", contentType);
+            exchange.getResponseHeaders().set("Cache-Control", cache);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        } catch (IOException e) {
+            Http.error(exchange, 500, "读取静态资源失败");
+        }
+    }
+
+    private static String contentType(String file) {
+        String lower = file.toLowerCase();
+        if (lower.endsWith(".html")) {
+            return "text/html; charset=utf-8";
+        }
+        if (lower.endsWith(".css")) {
+            return "text/css; charset=utf-8";
+        }
+        if (lower.endsWith(".js")) {
+            return "application/javascript; charset=utf-8";
+        }
+        if (lower.endsWith(".svg")) {
+            return "image/svg+xml";
+        }
+        if (lower.endsWith(".png")) {
+            return "image/png";
+        }
+        if (lower.endsWith(".ico")) {
+            return "image/x-icon";
+        }
+        if (lower.endsWith(".json")) {
+            return "application/json; charset=utf-8";
+        }
+        return "application/octet-stream";
+    }
+
+    private static void printHelp() {
+        System.out.println("""
+                Pulse Web
+
+                  --host <ip>       监听地址，服务器上用 0.0.0.0，默认 127.0.0.1
+                  --port <n>        端口，默认 8777
+                  --embedded        单进程模式：内置采集器，不用另外启动 pulse-collector
+                  --config <path>   配置文件路径，默认 config.json
+                  --token <口令>    启用后 /api/* 需要 x-token 或 ?token=
+                  --open            启动后打开浏览器
+                """);
+    }
+}

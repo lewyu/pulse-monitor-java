@@ -1,0 +1,124 @@
+package io.pulse.collector;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Linux 进程枚举：扫 /proc，读 stat 拿 CPU 时间 / 线程数 / RSS。 */
+public final class LinuxProcessSource implements ProcessSource {
+
+    private static final double CLK_TCK = 100.0;
+    private static final long PAGE_SIZE = 4096;
+
+    private record Parsed(ProcRow row, long cpuTicks, long startTicks) {
+    }
+
+    private final int cores;
+    private final double bootSeconds = bootTime();
+    private final Map<Integer, long[]> prev = new HashMap<>();
+    private double lastTs;
+
+    public LinuxProcessSource(int cores) {
+        this.cores = Math.max(1, cores);
+        sample();
+    }
+
+    @Override
+    public String kind() {
+        return "procfs";
+    }
+
+    @Override
+    public List<ProcRow> sample() {
+        double now = System.currentTimeMillis() / 1000.0;
+        double dt = lastTs > 0 ? Math.max(0.05, now - lastTs) : 0;
+        lastTs = now;
+
+        List<ProcRow> rows = new ArrayList<>(512);
+        Map<Integer, long[]> cur = new HashMap<>(1024);
+        try (DirectoryStream<Path> dirs = Files.newDirectoryStream(Path.of("/proc"))) {
+            for (Path dir : dirs) {
+                String fileName = dir.getFileName().toString();
+                if (fileName.isEmpty() || !Character.isDigit(fileName.charAt(0))) {
+                    continue;
+                }
+                int pid;
+                try {
+                    pid = Integer.parseInt(fileName);
+                } catch (NumberFormatException e) {
+                    continue;
+                }
+                Parsed parsed = read(pid);
+                if (parsed == null) {
+                    continue;
+                }
+                ProcRow row = parsed.row();
+                long[] old = prev.get(pid);
+                if (old != null && dt > 0 && Math.abs(old[1] - parsed.startTicks()) < CLK_TCK * 2) {
+                    double delta = (parsed.cpuTicks() - old[0]) / CLK_TCK;
+                    row.cpu = Math.round(Math.max(0, Math.min(delta / dt * 100.0, cores * 100.0)) * 100) / 100.0;
+                }
+                cur.put(pid, new long[]{parsed.cpuTicks(), parsed.startTicks()});
+                rows.add(row);
+            }
+        } catch (IOException e) {
+            // /proc 不可读时返回空列表，由上层记录错误
+        }
+        prev.clear();
+        prev.putAll(cur);
+        return rows;
+    }
+
+    private Parsed read(int pid) {
+        String text;
+        try {
+            text = Files.readString(Path.of("/proc", String.valueOf(pid), "stat"), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            return null;
+        }
+        int open = text.indexOf('(');
+        int close = text.lastIndexOf(')');
+        if (open < 0 || close < 0) {
+            return null;
+        }
+        String name = text.substring(open + 1, close);
+        String[] rest = text.substring(close + 2).trim().split("\\s+");
+        try {
+            // rest: state ppid pgrp session ... utime(11) stime(12) ... threads(17)
+            //       ... starttime(19) vsize(20) rss(21)
+            long utime = Long.parseLong(rest[11]);
+            long stime = Long.parseLong(rest[12]);
+            int threads = Integer.parseInt(rest[17]);
+            long startTicks = Long.parseLong(rest[19]);
+            long rssPages = Long.parseLong(rest[21]);
+
+            ProcRow row = new ProcRow(pid);
+            row.name = name;
+            row.memBytes = Math.max(0, rssPages) * PAGE_SIZE;
+            row.threads = threads;
+            row.started = bootSeconds + startTicks / CLK_TCK;
+            return new Parsed(row, utime + stime, startTicks);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static double bootTime() {
+        List<String> up = LinuxProbe.readLines("/proc/uptime");
+        double uptime = 0;
+        if (!up.isEmpty()) {
+            try {
+                uptime = Double.parseDouble(up.get(0).trim().split("\\s+")[0]);
+            } catch (RuntimeException ignored) {
+                uptime = 0;
+            }
+        }
+        return System.currentTimeMillis() / 1000.0 - uptime;
+    }
+}

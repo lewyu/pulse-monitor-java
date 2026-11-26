@@ -1,0 +1,27 @@
+{
+  "interval": 3,
+  "cooldown": 60,
+  "thresholds": {
+    "system_cpu": 85,
+    "system_mem": 85,
+    "disk": 90,
+    "service_cpu": 60,
+    "service_mem_mb": 1024,
+    "alert_all_services": false,
+    "sustain_seconds": 4
+  },
+  "watch": [
+    {
+      "name": "node.exe"
+    }
+  ],
+  "exclude": [
+    "Idle",
+    "System Idle Process",
+    "Memory Compression",
+    "Registry"
+  ],
+  "notify_browser": true,
+  "hide_system": true,
+  "mute_until": 1795668083.76
+}
