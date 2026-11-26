@@ -42,7 +42,7 @@ java -jar pulse-collector/target/pulse-collector.jar --push-to http://127.0.0.1:
 
 打开 <http://127.0.0.1:8777>。
 
-Windows 上还有 `build.cmd`、`start-web.cmd`、`start-collector.cmd` 三个双击脚本。
+Windows 上推荐直接双击 `start.cmd`（自动找 JDK 21+、缺 jar 时自动构建、启动后打开面板）；Linux/macOS 运行 `./start.sh`（同样自动找 JDK 21+、自动构建，默认只打印面板地址，`PULSE_OPEN=1` 可自动打开）；另有 `build.cmd`、`start-web.cmd`、`start-collector.cmd` 三个细分脚本。
 
 ## 命令行参数
 

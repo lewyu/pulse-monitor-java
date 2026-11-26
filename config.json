@@ -10,11 +10,7 @@
     "alert_all_services": false,
     "sustain_seconds": 4
   },
-  "watch": [
-    {
-      "name": "node.exe"
-    }
-  ],
+  "watch": [],
   "exclude": [
     "Idle",
     "System Idle Process",
@@ -23,5 +19,5 @@
   ],
   "notify_browser": true,
   "hide_system": true,
-  "mute_until": 1795668083.76
+  "mute_until": 0
 }
