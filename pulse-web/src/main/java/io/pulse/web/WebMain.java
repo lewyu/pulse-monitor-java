@@ -37,7 +37,7 @@ public final class WebMain {
     private static SseHub sse;
 
     public static void main(String[] args) throws Exception {
-        String host = "127.0.0.1";
+        String host = "0.0.0.0";
         int port = 8777;
         boolean open = false;
         boolean embedded = false;
@@ -124,7 +124,9 @@ public final class WebMain {
         }));
     }
 
-    /** 内嵌模式：把采样结果喂给 Hub，同时跟随配置文件里的采样间隔。 */
+    /**
+     * 内嵌模式：把采样结果喂给 Hub，同时跟随配置文件里的采样间隔。
+     */
     private static void startEmbedded(Engine engine, Config config) {
         engine.start();
         Thread feeder = new Thread(() -> {

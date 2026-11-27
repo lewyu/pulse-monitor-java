@@ -25,7 +25,7 @@ public final class CollectorMain {
 
     public static void main(String[] args) throws Exception {
         String pushTo = null;
-        String agentHost = "127.0.0.1";
+        String agentHost = "0.0.0.0";
         int agentPort = 8778;
         double interval = 2.0;
         String token = System.getenv().getOrDefault("PULSE_TOKEN", "");
