@@ -44,6 +44,19 @@ java -jar pulse-collector/target/pulse-collector.jar --push-to http://127.0.0.1:
 
 Windows 上推荐直接双击 `start.cmd`（自动找 JDK 8+、缺 jar 时自动构建、启动后打开面板）；Linux/macOS 运行 `./start.sh`（同样自动找 JDK 8+、自动构建，默认只打印面板地址，`PULSE_OPEN=1` 可自动打开）；另有 `build.cmd`、`start-web.cmd`、`start-collector.cmd` 三个细分脚本。
 
+**单机 Linux 一键启动（双层后台托管）**：
+
+```bash
+./start-linux.sh                 # 自动找 JDK 8 + 自动构建 + 后台拉起 Web 与 Collector
+./start-linux.sh status          # 查看运行状态与健康检查
+./start-linux.sh stop            # 停止全部
+./start-linux.sh restart         # 重启
+./start-linux.sh start --port 8799 --token mypass   # 自定义端口和口令
+./start-linux.sh start --embedded                   # 只想跑单进程时
+```
+
+无需 root、无需 systemd；PID 写在 `.run/*.pid`，日志写在 `.run/logs/`。详见「部署」章节。
+
 ## 命令行参数
 
 **pulse-web**
@@ -149,16 +162,34 @@ pulse-monitor-java/
 ├── deploy/                     systemd 单元（collector + web）
 ├── Dockerfile                  仅 Web 层进容器
 ├── build.cmd / start-*.cmd     Windows 双击脚本
-└── start-web.sh                Linux 启动脚本
+├── start.sh                    Linux/macOS 一键（前台单进程）
+├── start-linux.sh              Linux 单机一键（双层后台 + status/stop/restart）
+├── start-web.sh                Linux 单进程启动（精简版）
+└── .run/                       start-linux.sh 运行时生成：PID + 日志（已 gitignore）
 ```
 
 ## 部署
 
 **Linux / 服务器**
 
+两种选择，按需取一：
+
+*方式一：单机一键脚本（推荐单机快速上手，无需 root）*
+
+```bash
+./start-linux.sh                 # 自动找 JDK 8 + 缺 jar 自动构建 + 后台拉起两层
+./start-linux.sh status          # 看状态 / 健康检查
+./start-linux.sh stop            # 停止
+```
+
+脚本默认 Web 监听 `0.0.0.0:8777`、Collector 推 `127.0.0.1:8777`，可用 `PULSE_HOST/PULSE_PORT/PULSE_TOKEN` 或命令行参数覆盖（见 `./start-linux.sh --help`）。进程以 nohup 后台驻留，PID/日志在 `.run/`；如需开机自启仍用下面的 systemd。
+
+*方式二：systemd 服务（推荐服务器长期运行，需 root）*
+
 ```bash
 mvn -DskipTests package
 sudo mkdir -p /opt/pulse && sudo cp pulse-*/target/*.jar /opt/pulse/
+sudo cp config.json /opt/pulse/
 sudo cp deploy/pulse-*.service /etc/systemd/system/
 sudo systemctl enable --now pulse-web pulse-collector
 ```
