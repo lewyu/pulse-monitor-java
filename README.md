@@ -25,7 +25,7 @@
 
 ## 快速开始
 
-需要 **JDK 21+**、**Maven 3.9+**。
+需要 **JDK 1.8+**（编译目标为 Java 8，推荐 JDK 8）、**Maven 3.9+**。
 
 ```bash
 # 构建（生成两个可执行 fat jar）
@@ -42,7 +42,7 @@ java -jar pulse-collector/target/pulse-collector.jar --push-to http://127.0.0.1:
 
 打开 <http://127.0.0.1:8777>。
 
-Windows 上推荐直接双击 `start.cmd`（自动找 JDK 21+、缺 jar 时自动构建、启动后打开面板）；Linux/macOS 运行 `./start.sh`（同样自动找 JDK 21+、自动构建，默认只打印面板地址，`PULSE_OPEN=1` 可自动打开）；另有 `build.cmd`、`start-web.cmd`、`start-collector.cmd` 三个细分脚本。
+Windows 上推荐直接双击 `start.cmd`（自动找 JDK 8+、缺 jar 时自动构建、启动后打开面板）；Linux/macOS 运行 `./start.sh`（同样自动找 JDK 8+、自动构建，默认只打印面板地址，`PULSE_OPEN=1` 可自动打开）；另有 `build.cmd`、`start-web.cmd`、`start-collector.cmd` 三个细分脚本。
 
 ## 命令行参数
 
@@ -136,7 +136,7 @@ net.sent_total Java 2925130370    psutil 2925132623    0.0%
 
 ```
 pulse-monitor-java/
-├── pom.xml                     父 POM（JDK 21，模块聚合）
+├── pom.xml                     父 POM（JDK 1.8 编译目标，模块聚合）
 ├── pulse-core/                 共享层：JSON、配置、告警引擎、HTTP 工具
 │   └── io/pulse/core/          Json / Config / AlertEngine / M / Http
 ├── pulse-collector/            采集层
@@ -206,4 +206,4 @@ Web 以最后收到的一台为主视图，`/api/health` 的 `hosts` 里能看�
 | 端口列全空 | Linux 采集器暂未实现端口映射；Windows 需非管理员即可读 TCP 表 |
 | exe/账户列部分为空 | 受保护进程需要管理员权限，和任务管理器表现一致 |
 | 页面 SSE 断开 | 反向代理缓冲没关，见上面的 Nginx 配置 |
-| 启动有 native access 警告 | JDK21+ 加 `--enable-native-access=ALL-UNNAMED`（systemd 单元里已加） |
+| 编译报「不支持 release/source 1.8」 | 请用 JDK 8 或更高版本执行 Maven，项目编译目标为 Java 8 |

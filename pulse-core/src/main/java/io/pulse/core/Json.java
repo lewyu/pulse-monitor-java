@@ -28,18 +28,18 @@ public final class Json {
     private static void writeValue(Object v, StringBuilder sb) {
         if (v == null) {
             sb.append("null");
-        } else if (v instanceof String s) {
-            writeString(s, sb);
-        } else if (v instanceof Boolean b) {
-            sb.append(b ? "true" : "false");
+        } else if (v instanceof String) {
+            writeString((String) v, sb);
+        } else if (v instanceof Boolean) {
+            sb.append((Boolean) v ? "true" : "false");
         } else if (v instanceof Double || v instanceof Float) {
             writeNumber(((Number) v).doubleValue(), sb);
-        } else if (v instanceof Number n) {
-            sb.append(n.longValue());
-        } else if (v instanceof Map<?, ?> m) {
-            writeObject(m, sb);
-        } else if (v instanceof Iterable<?> it) {
-            writeArray(it, sb);
+        } else if (v instanceof Number) {
+            sb.append(((Number) v).longValue());
+        } else if (v instanceof Map) {
+            writeObject((Map<?, ?>) v, sb);
+        } else if (v instanceof Iterable) {
+            writeArray((Iterable<?>) v, sb);
         } else if (v.getClass().isArray()) {
             writeArray(java.util.Arrays.asList((Object[]) v), sb);
         } else {
@@ -94,20 +94,33 @@ public final class Json {
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
             switch (c) {
-                case '"' -> sb.append("\\\"");
-                case '\\' -> sb.append("\\\\");
-                case '\n' -> sb.append("\\n");
-                case '\r' -> sb.append("\\r");
-                case '\t' -> sb.append("\\t");
-                case '\b' -> sb.append("\\b");
-                case '\f' -> sb.append("\\f");
-                default -> {
+                case '"':
+                    sb.append("\\\"");
+                    break;
+                case '\\':
+                    sb.append("\\\\");
+                    break;
+                case '\n':
+                    sb.append("\\n");
+                    break;
+                case '\r':
+                    sb.append("\\r");
+                    break;
+                case '\t':
+                    sb.append("\\t");
+                    break;
+                case '\b':
+                    sb.append("\\b");
+                    break;
+                case '\f':
+                    sb.append("\\f");
+                    break;
+                default:
                     if (c < 0x20) {
                         sb.append(String.format("\\u%04x", (int) c));
                     } else {
                         sb.append(c);
                     }
-                }
             }
         }
         sb.append('"');
@@ -128,8 +141,8 @@ public final class Json {
     @SuppressWarnings("unchecked")
     public static Map<String, Object> parseObject(String text) {
         Object v = parse(text);
-        if (v instanceof Map<?, ?> m) {
-            return (Map<String, Object>) m;
+        if (v instanceof Map) {
+            return (Map<String, Object>) v;
         }
         throw new IllegalArgumentException("期望 JSON 对象，实际是 " + (v == null ? "null" : v.getClass().getSimpleName()));
     }
@@ -159,15 +172,22 @@ public final class Json {
                 throw new IllegalArgumentException("JSON 内容为空");
             }
             char c = src.charAt(pos);
-            return switch (c) {
-                case '{' -> object();
-                case '[' -> array();
-                case '"' -> string();
-                case 't' -> literal("true", Boolean.TRUE);
-                case 'f' -> literal("false", Boolean.FALSE);
-                case 'n' -> literal("null", null);
-                default -> number();
-            };
+            switch (c) {
+                case '{':
+                    return object();
+                case '[':
+                    return array();
+                case '"':
+                    return string();
+                case 't':
+                    return literal("true", Boolean.TRUE);
+                case 'f':
+                    return literal("false", Boolean.FALSE);
+                case 'n':
+                    return literal("null", null);
+                default:
+                    return number();
+            }
         }
 
         private Object literal(String word, Object val) {
@@ -238,22 +258,39 @@ public final class Json {
                 }
                 char esc = next();
                 switch (esc) {
-                    case '"' -> sb.append('"');
-                    case '\\' -> sb.append('\\');
-                    case '/' -> sb.append('/');
-                    case 'b' -> sb.append('\b');
-                    case 'f' -> sb.append('\f');
-                    case 'n' -> sb.append('\n');
-                    case 'r' -> sb.append('\r');
-                    case 't' -> sb.append('\t');
-                    case 'u' -> {
+                    case '"':
+                        sb.append('"');
+                        break;
+                    case '\\':
+                        sb.append('\\');
+                        break;
+                    case '/':
+                        sb.append('/');
+                        break;
+                    case 'b':
+                        sb.append('\b');
+                        break;
+                    case 'f':
+                        sb.append('\f');
+                        break;
+                    case 'n':
+                        sb.append('\n');
+                        break;
+                    case 'r':
+                        sb.append('\r');
+                        break;
+                    case 't':
+                        sb.append('\t');
+                        break;
+                    case 'u':
                         if (pos + 4 > src.length()) {
                             throw new IllegalArgumentException("\\u 转义不完整");
                         }
                         sb.append((char) Integer.parseInt(src.substring(pos, pos + 4), 16));
                         pos += 4;
-                    }
-                    default -> throw new IllegalArgumentException("非法转义 \\" + esc);
+                        break;
+                    default:
+                        throw new IllegalArgumentException("非法转义 \\" + esc);
                 }
             }
         }

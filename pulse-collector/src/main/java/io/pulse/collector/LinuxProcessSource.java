@@ -1,10 +1,13 @@
 package io.pulse.collector;
 
+import io.pulse.core.M;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -16,7 +19,29 @@ public final class LinuxProcessSource implements ProcessSource {
     private static final double CLK_TCK = 100.0;
     private static final long PAGE_SIZE = 4096;
 
-    private record Parsed(ProcRow row, long cpuTicks, long startTicks) {
+    /** Java 8 无 record，用简单不可变类等价替代。 */
+    private static final class Parsed {
+        private final ProcRow row;
+        private final long cpuTicks;
+        private final long startTicks;
+
+        Parsed(ProcRow row, long cpuTicks, long startTicks) {
+            this.row = row;
+            this.cpuTicks = cpuTicks;
+            this.startTicks = startTicks;
+        }
+
+        ProcRow row() {
+            return row;
+        }
+
+        long cpuTicks() {
+            return cpuTicks;
+        }
+
+        long startTicks() {
+            return startTicks;
+        }
     }
 
     private final int cores;
@@ -42,7 +67,7 @@ public final class LinuxProcessSource implements ProcessSource {
 
         List<ProcRow> rows = new ArrayList<>(512);
         Map<Integer, long[]> cur = new HashMap<>(1024);
-        try (DirectoryStream<Path> dirs = Files.newDirectoryStream(Path.of("/proc"))) {
+        try (DirectoryStream<Path> dirs = Files.newDirectoryStream(Paths.get("/proc"))) {
             for (Path dir : dirs) {
                 String fileName = dir.getFileName().toString();
                 if (fileName.isEmpty() || !Character.isDigit(fileName.charAt(0))) {
@@ -78,7 +103,7 @@ public final class LinuxProcessSource implements ProcessSource {
     private Parsed read(int pid) {
         String text;
         try {
-            text = Files.readString(Path.of("/proc", String.valueOf(pid), "stat"), StandardCharsets.UTF_8);
+            text = M.readString(Paths.get("/proc", String.valueOf(pid), "stat"), StandardCharsets.UTF_8);
         } catch (IOException e) {
             return null;
         }

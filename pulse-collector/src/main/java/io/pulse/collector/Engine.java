@@ -6,6 +6,8 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -23,9 +25,9 @@ import java.util.Set;
  */
 public final class Engine {
 
-    private static final Set<String> SYSTEM_USERS = Set.of(
+    private static final Set<String> SYSTEM_USERS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "nt authority\\system", "nt authority\\local service", "nt authority\\network service",
-            "system", "localsystem", "root", "daemon", "window manager");
+            "system", "localsystem", "root", "daemon", "window manager")));
 
     private static final DateTimeFormatter HMS = DateTimeFormatter.ofPattern("HH:mm:ss")
             .withZone(ZoneId.systemDefault());
@@ -41,7 +43,8 @@ public final class Engine {
     private final double bootSeconds;
 
     private volatile double interval = 2.0;
-    private volatile List<String> exclude = List.of("Idle", "System Idle Process", "Memory Compression", "Registry");
+    private volatile List<String> exclude = Collections.unmodifiableList(Arrays.asList(
+            "Idle", "System Idle Process", "Memory Compression", "Registry"));
     private volatile int agentPort;
     private volatile Map<String, Object> snapshot;
     private volatile long version;
@@ -72,7 +75,7 @@ public final class Engine {
 
     public void setExclude(List<String> names) {
         if (names != null && !names.isEmpty()) {
-            this.exclude = List.copyOf(names);
+            this.exclude = Collections.unmodifiableList(new ArrayList<>(names));
         }
     }
 
@@ -98,7 +101,7 @@ public final class Engine {
 
     public List<Map<String, Object>> processes(String serviceName) {
         List<Map<String, Object>> rows = procRows.get(serviceName);
-        return rows == null ? List.of() : new ArrayList<>(rows);
+        return rows == null ? Collections.<Map<String, Object>>emptyList() : new ArrayList<>(rows);
     }
 
     public synchronized void start() {
@@ -178,7 +181,7 @@ public final class Engine {
                     "pid", row.pid, "cpu", row.cpu, "mem_mb", memMb,
                     "threads", row.threads, "session", row.session,
                     "started", row.started, "status", row.status,
-                    "exe", exe, "ports", portMap.getOrDefault(row.pid, List.of()));
+                    "exe", exe, "ports", portMap.getOrDefault(row.pid, Collections.<Integer>emptyList()));
             details.computeIfAbsent(row.name, k -> new ArrayList<>()).add(detail);
 
             Map<String, Object> g = groups.get(row.name);
@@ -200,7 +203,7 @@ public final class Engine {
             pids.add(row.pid);
             @SuppressWarnings("unchecked")
             List<Integer> gPorts = (List<Integer>) g.get("ports");
-            for (Integer p : portMap.getOrDefault(row.pid, List.of())) {
+            for (Integer p : portMap.getOrDefault(row.pid, Collections.<Integer>emptyList())) {
                 if (!gPorts.contains(p)) {
                     gPorts.add(p);
                 }
@@ -247,7 +250,7 @@ public final class Engine {
             enricher.prune(alive);
         }
 
-        system.put("load", List.of());
+        system.put("load", Collections.emptyList());
         system.put("proc_count", alive.size());
         system.put("thread_count", threadTotal);
 
@@ -289,11 +292,11 @@ public final class Engine {
 
     private static String resolveHostName() {
         String env = System.getenv("COMPUTERNAME");
-        if (env != null && !env.isBlank()) {
+        if (env != null && !M.blank(env)) {
             return env;
         }
         env = System.getenv("HOSTNAME");
-        if (env != null && !env.isBlank()) {
+        if (env != null && !M.blank(env)) {
             return env;
         }
         try {

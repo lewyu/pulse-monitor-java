@@ -1,5 +1,7 @@
 package io.pulse.collector;
 
+import io.pulse.core.M;
+
 import com.sun.jna.Memory;
 import com.sun.jna.Pointer;
 import com.sun.jna.ptr.IntByReference;
@@ -8,6 +10,7 @@ import com.sun.jna.ptr.PointerByReference;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -103,7 +106,7 @@ public final class WinProbe implements SystemProbe {
         int status = Win32.NtDll.I.NtQuerySystemInformation(
                 SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, buf, bytes, ret);
         if (status != 0) {
-            return List.of();
+            return Collections.emptyList();
         }
         int n = ret.getValue() / PROCESSOR_ENTRY_SIZE;
         if (n <= 0) {
@@ -148,7 +151,7 @@ public final class WinProbe implements SystemProbe {
     private Map<String, Object> memory() {
         Win32.MemoryStatusEx status = new Win32.MemoryStatusEx();
         if (!Win32.Kernel32.I.GlobalMemoryStatusEx(status)) {
-            return Map.of("total", 0, "used", 0, "available", 0, "percent", 0);
+            return M.of("total", 0, "used", 0, "available", 0, "percent", 0);
         }
         long total = status.ullTotalPhys;
         long avail = status.ullAvailPhys;
@@ -165,7 +168,7 @@ public final class WinProbe implements SystemProbe {
     private Map<String, Object> swap() {
         Win32.MemoryStatusEx status = new Win32.MemoryStatusEx();
         if (!Win32.Kernel32.I.GlobalMemoryStatusEx(status)) {
-            return Map.of("total", 0, "used", 0, "percent", 0);
+            return M.of("total", 0, "used", 0, "percent", 0);
         }
         long total = Math.max(0, status.ullTotalPageFile - status.ullTotalPhys);
         long avail = Math.max(0, status.ullAvailPageFile - status.ullAvailPhys);
@@ -198,7 +201,7 @@ public final class WinProbe implements SystemProbe {
 
     private String diskRoot() {
         String drive = System.getenv("SystemDrive");
-        if (drive != null && !drive.isBlank()) {
+        if (!M.blank(drive)) {
             return drive + "\\";
         }
         File[] roots = File.listRoots();

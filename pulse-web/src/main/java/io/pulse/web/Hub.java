@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.LinkedHashMap;
@@ -25,8 +26,29 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class Hub {
 
-    /** 由采集器上报后补齐的完整快照。 */
-    public record Ingested(Map<String, Object> snapshot, double ts, String agentBase) {
+    /** 由采集器上报后补齐的完整快照（Java 8 无 record，用不可变类等价替代）。 */
+    public static final class Ingested {
+        private final Map<String, Object> snapshot;
+        private final double ts;
+        private final String agentBase;
+
+        public Ingested(Map<String, Object> snapshot, double ts, String agentBase) {
+            this.snapshot = snapshot;
+            this.ts = ts;
+            this.agentBase = agentBase;
+        }
+
+        public Map<String, Object> snapshot() {
+            return snapshot;
+        }
+
+        public double ts() {
+            return ts;
+        }
+
+        public String agentBase() {
+            return agentBase;
+        }
     }
 
     private final Config config;
@@ -78,11 +100,11 @@ public final class Hub {
         Map<String, Object> host = M.asMap(raw.get("host"));
         String hostName = host == null ? "unknown" : M.s(host.get("name"), "unknown");
         int agentPort = host == null ? 0 : M.i(host.get("agent_port"), 0);
-        String agentBase = agentPort > 0 && remoteAddress != null && !remoteAddress.isBlank()
+        String agentBase = agentPort > 0 && !M.blank(remoteAddress)
                 ? "http://" + remoteAddress + ":" + agentPort : null;
 
         @SuppressWarnings("unchecked")
-        List<Map<String, Object>> services = (List<Map<String, Object>>) (List<?>) raw.getOrDefault("services", List.of());
+        List<Map<String, Object>> services = (List<Map<String, Object>>) (List<?>) raw.getOrDefault("services", Collections.emptyList());
         enrichServices(services);
         @SuppressWarnings("unchecked")
         Map<String, Object> system = (Map<String, Object>) raw.get("system");
@@ -123,7 +145,7 @@ public final class Hub {
             String name = M.s(s.get("name"), "unknown");
             boolean watched = watchMap.containsKey(name);
             s.put("watched", watched);
-            Map<String, Object> w = watchMap.getOrDefault(name, Map.of());
+            Map<String, Object> w = watchMap.getOrDefault(name, Collections.<String, Object>emptyMap());
             s.put("thresholds", M.of(
                     "cpu", M.d(w.get("cpu"), defCpu),
                     "mem_mb", M.d(w.get("mem_mb"), defMem)));
@@ -213,11 +235,12 @@ public final class Hub {
         }
         Ingested in = active();
         if (in == null || in.agentBase() == null) {
-            return List.of();
+            return Collections.emptyList();
         }
         try {
-            String url = in.agentBase() + "/detail?name=" + java.net.URLEncoder.encode(name, java.nio.charset.StandardCharsets.UTF_8);
-            Map<String, Object> res = Json.parseObject(Http.get(url, Map.of(), Duration.ofSeconds(4)));
+            String url = in.agentBase() + "/detail?name=" + java.net.URLEncoder.encode(name, "UTF-8");
+            Map<String, Object> res = Json.parseObject(Http.get(url,
+                    Collections.<String, String>emptyMap(), Duration.ofSeconds(4)));
             List<Object> rows = M.asList(res.get("processes"));
             List<Map<String, Object>> out = new ArrayList<>();
             if (rows != null) {
@@ -230,7 +253,7 @@ public final class Hub {
             }
             return out;
         } catch (IOException e) {
-            return List.of();
+            return Collections.emptyList();
         }
     }
 }

@@ -1,5 +1,6 @@
 package io.pulse.collector;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -15,6 +16,6 @@ public interface SystemProbe {
     }
 
     static List<Object> emptyLoad() {
-        return List.of();
+        return Collections.emptyList();
     }
 }

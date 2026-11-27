@@ -5,6 +5,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -22,11 +23,42 @@ import java.util.Set;
  */
 public final class AlertEngine {
 
-    /** 一次静音操作的返回结果。 */
-    public record MuteResult(double until, int restored) {
+    /** 一次静音操作的返回结果（Java 8 无 record，用不可变类等价替代）。 */
+    public static final class MuteResult {
+        private final double until;
+        private final int restored;
+
+        public MuteResult(double until, int restored) {
+            this.until = until;
+            this.restored = restored;
+        }
+
+        public double until() {
+            return until;
+        }
+
+        public int restored() {
+            return restored;
+        }
     }
 
-    private record Life(Set<Integer> pids, boolean watched) {
+    /** 服务上一帧的进程集合与监控状态。 */
+    private static final class Life {
+        private final Set<Integer> pids;
+        private final boolean watched;
+
+        Life(Set<Integer> pids, boolean watched) {
+            this.pids = pids;
+            this.watched = watched;
+        }
+
+        Set<Integer> pids() {
+            return pids;
+        }
+
+        boolean watched() {
+            return watched;
+        }
     }
 
     private final Config config;
@@ -109,7 +141,7 @@ public final class AlertEngine {
             namesNow.add(name);
             boolean watched = M.b(s.get("watched"), false);
             Life prev = life.get(name);
-            Set<Integer> prevPids = prev == null ? Set.of() : prev.pids();
+            Set<Integer> prevPids = prev == null ? Collections.<Integer>emptySet() : prev.pids();
             boolean wasWatched = prev != null && prev.watched();
             Set<Integer> nowPids = pidSet(s.get("pids"));
             if (watched && wasWatched) {

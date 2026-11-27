@@ -13,8 +13,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -45,26 +45,38 @@ public final class WebMain {
         token = System.getenv().getOrDefault("PULSE_TOKEN", "");
 
         for (int i = 0; i < args.length; i++) {
-            switch (args[i]) {
-                case "--host" -> host = args[++i];
-                case "--port" -> port = Integer.parseInt(args[++i]);
-                case "--open" -> open = true;
-                case "--embedded" -> embedded = true;
-                case "--config" -> configPath = args[++i];
-                case "--token" -> token = args[++i];
-                case "-h", "--help" -> {
+            String arg = args[i];
+            switch (arg) {
+                case "--host":
+                    host = args[++i];
+                    break;
+                case "--port":
+                    port = Integer.parseInt(args[++i]);
+                    break;
+                case "--open":
+                    open = true;
+                    break;
+                case "--embedded":
+                    embedded = true;
+                    break;
+                case "--config":
+                    configPath = args[++i];
+                    break;
+                case "--token":
+                    token = args[++i];
+                    break;
+                case "-h":
+                case "--help":
                     printHelp();
                     return;
-                }
-                default -> {
-                    System.err.println("未知参数: " + args[i]);
+                default:
+                    System.err.println("未知参数: " + arg);
                     printHelp();
                     System.exit(2);
-                }
             }
         }
 
-        Config config = new Config(Path.of(configPath));
+        Config config = new Config(Paths.get(configPath));
         CONFIG = config;
         sse = new SseHub();
         Engine engine = embedded ? new Engine() : null;
@@ -92,8 +104,8 @@ public final class WebMain {
         String url = "http://" + shownHost + ":" + port;
         System.out.printf("[pulse-web] 面板已启动 -> %s%n", url);
         System.out.printf("[pulse-web] 数据模式：%s%n", embedded ? "内嵌采集（单进程）" : "等待采集器推送 /api/ingest");
-        System.out.printf("[pulse-web] 配置文件：%s%s%n", Path.of(configPath).toAbsolutePath(),
-                token.isBlank() ? "" : "（已启用口令）");
+        System.out.printf("[pulse-web] 配置文件：%s%s%n", Paths.get(configPath).toAbsolutePath(),
+                M.blank(token) ? "" : "（已启用口令）");
 
         if (open) {
             try {
@@ -149,7 +161,7 @@ public final class WebMain {
         String path = exchange.getRequestURI().getPath();
         try {
             if (path.startsWith("/api")) {
-                if (!token.isBlank() && !token.equals(tokenOf(exchange))) {
+                if (!M.blank(token) && !token.equals(tokenOf(exchange))) {
                     Http.error(exchange, 401, "unauthorized");
                     return;
                 }
@@ -165,7 +177,7 @@ public final class WebMain {
 
     private static String tokenOf(HttpExchange exchange) {
         String header = exchange.getRequestHeaders().getFirst("x-token");
-        if (header != null && !header.isBlank()) {
+        if (!M.blank(header)) {
             return header;
         }
         return Http.query(exchange.getRequestURI()).getOrDefault("token", "");
@@ -174,37 +186,45 @@ public final class WebMain {
     private static void routeApi(HttpExchange exchange, String path) throws IOException {
         String method = exchange.getRequestMethod();
         switch (path) {
-            case "/api/health" -> Http.sendJson(exchange, 200, health());
-            case "/api/snapshot" -> {
+            case "/api/health":
+                Http.sendJson(exchange, 200, health());
+                break;
+            case "/api/snapshot":
                 Map<String, Object> snap = hub.snapshot();
                 if (snap == null) {
                     Http.error(exchange, 503, "正在等待采集数据，请稍候");
                     return;
                 }
                 Http.sendJson(exchange, 200, snap);
-            }
-            case "/api/stream" -> sse.handle(exchange);
-            case "/api/history" -> {
+                break;
+            case "/api/stream":
+                sse.handle(exchange);
+                break;
+            case "/api/history":
                 Map<String, String> q = Http.query(exchange.getRequestURI());
                 String name = q.getOrDefault("name", "__system__");
                 int limit = (int) M.l(q.getOrDefault("limit", "180"), 180);
                 Http.sendJson(exchange, 200, M.of("name", name, "points", hub.history(name, limit)));
-            }
-            case "/api/service" -> serviceDetail(exchange);
-            case "/api/config" -> {
+                break;
+            case "/api/service":
+                serviceDetail(exchange);
+                break;
+            case "/api/config":
                 if ("POST".equals(method)) {
                     Map<String, Object> patch = Http.jsonBody(exchange);
                     Http.sendJson(exchange, 200, CONFIG.update(patch));
                 } else {
                     Http.sendJson(exchange, 200, CONFIG.data());
                 }
-            }
-            case "/api/watch" -> {
+                break;
+            case "/api/watch":
                 Map<String, Object> body = Http.jsonBody(exchange);
                 Http.sendJson(exchange, 200, addWatch(body));
-            }
-            case "/api/mute" -> Http.sendJson(exchange, 200, mute(exchange));
-            case "/api/ingest" -> {
+                break;
+            case "/api/mute":
+                Http.sendJson(exchange, 200, mute(exchange));
+                break;
+            case "/api/ingest":
                 if (!"POST".equals(method)) {
                     Http.error(exchange, 405, "只支持 POST");
                     return;
@@ -218,16 +238,15 @@ public final class WebMain {
                         : exchange.getRemoteAddress().getAddress().getHostAddress();
                 Map<String, Object> full = hub.ingest(raw, remote);
                 Http.sendJson(exchange, 200, M.of("ok", true, "ts", full.get("ts"), "version", hub.version()));
-            }
-            default -> {
+                break;
+            default:
                 if (path.startsWith("/api/watch/") && "DELETE".equals(method)) {
-                    String name = java.net.URLDecoder.decode(
-                            path.substring("/api/watch/".length()), StandardCharsets.UTF_8);
-                    Http.sendJson(exchange, 200, removeWatch(name));
+                    String watchName = java.net.URLDecoder.decode(
+                            path.substring("/api/watch/".length()), "UTF-8");
+                    Http.sendJson(exchange, 200, removeWatch(watchName));
                     return;
                 }
                 Http.error(exchange, 404, "接口不存在: " + path);
-            }
         }
     }
 
@@ -254,7 +273,7 @@ public final class WebMain {
             Http.error(exchange, 503, "数据尚未就绪");
             return;
         }
-        if (name.isBlank()) {
+        if (M.blank(name)) {
             Http.error(exchange, 400, "name 不能为空");
             return;
         }
@@ -339,7 +358,7 @@ public final class WebMain {
                 Http.error(exchange, 404, "not found");
                 return;
             }
-            byte[] body = in.readAllBytes();
+            byte[] body = M.bytes(in);
             String cache = rel.endsWith(".html") ? "no-cache" : "public, max-age=60";
             exchange.getResponseHeaders().set("Content-Type", contentType);
             exchange.getResponseHeaders().set("Cache-Control", cache);
@@ -378,15 +397,13 @@ public final class WebMain {
     }
 
     private static void printHelp() {
-        System.out.println("""
-                Pulse Web
-
-                  --host <ip>       监听地址，服务器上用 0.0.0.0，默认 127.0.0.1
-                  --port <n>        端口，默认 8777
-                  --embedded        单进程模式：内置采集器，不用另外启动 pulse-collector
-                  --config <path>   配置文件路径，默认 config.json
-                  --token <口令>    启用后 /api/* 需要 x-token 或 ?token=
-                  --open            启动后打开浏览器
-                """);
+        System.out.println("Pulse Web\n"
+                + "\n"
+                + "  --host <ip>       监听地址，服务器上用 0.0.0.0，默认 127.0.0.1\n"
+                + "  --port <n>        端口，默认 8777\n"
+                + "  --embedded        单进程模式：内置采集器，不用另外启动 pulse-collector\n"
+                + "  --config <path>   配置文件路径，默认 config.json\n"
+                + "  --token <口令>    启用后 /api/* 需要 x-token 或 ?token=\n"
+                + "  --open            启动后打开浏览器");
     }
 }

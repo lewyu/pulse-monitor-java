@@ -21,8 +21,25 @@ import java.util.concurrent.TimeUnit;
  */
 public final class Enricher extends Thread {
 
-    public record Info(String exe, String username) {
+    /** Java 8 无 record，用不可变类等价替代。 */
+    public static final class Info {
         static final Info EMPTY = new Info("", "");
+
+        private final String exe;
+        private final String username;
+
+        public Info(String exe, String username) {
+            this.exe = exe == null ? "" : exe;
+            this.username = username == null ? "" : username;
+        }
+
+        public String exe() {
+            return exe;
+        }
+
+        public String username() {
+            return username;
+        }
     }
 
     private final Map<Integer, Info> cache = new ConcurrentHashMap<>();

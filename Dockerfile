@@ -10,7 +10,7 @@
 #   # 宿主机采集器推送：
 #   java -jar pulse-collector.jar --push-to http://127.0.0.1:8777 --token your-token
 
-FROM maven:3.9-eclipse-temurin-21 AS build
+FROM maven:3.9-eclipse-temurin-8 AS build
 WORKDIR /src
 COPY pom.xml ./
 COPY pulse-core/pom.xml pulse-core/
@@ -20,7 +20,7 @@ RUN mvn -B -q dependency:go-offline
 COPY . .
 RUN mvn -B -q -DskipTests package
 
-FROM eclipse-temurin:21-jre
+FROM eclipse-temurin:8-jre
 WORKDIR /app
 COPY --from=build /src/pulse-web/target/pulse-web.jar /app/pulse-web.jar
 ENV PULSE_CONFIG=/data/config.json

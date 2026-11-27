@@ -5,6 +5,7 @@ import com.sun.jna.Pointer;
 import com.sun.jna.ptr.IntByReference;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -48,7 +49,7 @@ public final class PortScanner extends Thread {
     public void run() {
         while (running) {
             try {
-                ports = windows ? scanWindows() : Map.of();
+                ports = windows ? scanWindows() : Collections.<Integer, List<Integer>>emptyMap();
             } catch (Throwable t) {
                 // 扫描失败保留上一次结果
             }

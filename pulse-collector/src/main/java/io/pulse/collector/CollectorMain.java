@@ -7,6 +7,7 @@ import io.pulse.core.M;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -33,21 +34,32 @@ public final class CollectorMain {
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
             switch (a) {
-                case "--push-to" -> pushTo = strip(args[++i]);
-                case "--agent-host" -> agentHost = args[++i];
-                case "--agent-port" -> agentPort = Integer.parseInt(args[++i]);
-                case "--interval" -> interval = Double.parseDouble(args[++i]);
-                case "--token" -> token = args[++i];
-                case "--once" -> once = true;
-                case "-h", "--help" -> {
+                case "--push-to":
+                    pushTo = strip(args[++i]);
+                    break;
+                case "--agent-host":
+                    agentHost = args[++i];
+                    break;
+                case "--agent-port":
+                    agentPort = Integer.parseInt(args[++i]);
+                    break;
+                case "--interval":
+                    interval = Double.parseDouble(args[++i]);
+                    break;
+                case "--token":
+                    token = args[++i];
+                    break;
+                case "--once":
+                    once = true;
+                    break;
+                case "-h":
+                case "--help":
                     printHelp();
                     return;
-                }
-                default -> {
+                default:
                     System.err.println("未知参数: " + a);
                     printHelp();
                     System.exit(2);
-                }
             }
         }
 
@@ -94,7 +106,9 @@ public final class CollectorMain {
     private static void pushLoop(Engine engine, String base, String token) {
         String ingestUrl = base + "/api/ingest";
         String configUrl = base + "/api/config";
-        Map<String, String> headers = token.isBlank() ? Map.of() : Map.of("x-token", token);
+        Map<String, String> headers = M.blank(token)
+                ? Collections.<String, String>emptyMap()
+                : Collections.singletonMap("x-token", token);
         long lastVersion = -1;
         long lastConfigAt = 0;
         long lastFailLog = 0;
@@ -150,15 +164,13 @@ public final class CollectorMain {
     }
 
     private static void printHelp() {
-        System.out.println("""
-                Pulse 采集器
-
-                  --push-to <url>     推送到 Web 层，例如 http://127.0.0.1:8777
-                  --agent-port <n>    本机诊断端口，默认 8778，0 表示关闭
-                  --agent-host <ip>   诊断端点绑定地址，默认 127.0.0.1
-                  --interval <秒>     初始采样间隔，默认 2（推模式下会被 Web 配置覆盖）
-                  --token <口令>      与 Web 层 PULSE_TOKEN 一致时自动带上 x-token
-                  --once              只采一次并打印 JSON，便于排查
-                """);
+        System.out.println("Pulse 采集器\n"
+                + "\n"
+                + "  --push-to <url>     推送到 Web 层，例如 http://127.0.0.1:8777\n"
+                + "  --agent-port <n>    本机诊断端口，默认 8778，0 表示关闭\n"
+                + "  --agent-host <ip>   诊断端点绑定地址，默认 127.0.0.1\n"
+                + "  --interval <秒>     初始采样间隔，默认 2（推模式下会被 Web 配置覆盖）\n"
+                + "  --token <口令>      与 Web 层 PULSE_TOKEN 一致时自动带上 x-token\n"
+                + "  --once              只采一次并打印 JSON，便于排查");
     }
 }

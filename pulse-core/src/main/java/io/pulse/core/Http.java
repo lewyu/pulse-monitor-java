@@ -2,25 +2,22 @@ package io.pulse.core;
 
 import com.sun.net.httpserver.HttpExchange;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UnsupportedEncodingException;
+import java.net.HttpURLConnection;
 import java.net.URI;
+import java.net.URL;
 import java.net.URLDecoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 
-/** HTTP 小工具：JDK 自带 HttpServer/HttpClient 已经够用，不引入框架。 */
+/** HTTP 小工具：JDK 自带 HttpServer/HttpURLConnection 已经够用，不引入框架。 */
 public final class Http {
-
-    private static final HttpClient CLIENT = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(3))
-            .build();
 
     private Http() {
     }
@@ -56,13 +53,13 @@ public final class Http {
 
     public static String body(HttpExchange exchange) throws IOException {
         try (InputStream in = exchange.getRequestBody()) {
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            return new String(M.bytes(in), StandardCharsets.UTF_8);
         }
     }
 
     public static Map<String, Object> jsonBody(HttpExchange exchange) throws IOException {
         String raw = body(exchange);
-        if (raw == null || raw.isBlank()) {
+        if (M.blank(raw)) {
             return new HashMap<>();
         }
         return Json.parseObject(raw);
@@ -78,46 +75,74 @@ public final class Http {
             int eq = pair.indexOf('=');
             String k = eq < 0 ? pair : pair.substring(0, eq);
             String v = eq < 0 ? "" : pair.substring(eq + 1);
-            out.put(URLDecoder.decode(k, StandardCharsets.UTF_8), URLDecoder.decode(v, StandardCharsets.UTF_8));
+            out.put(decode(k), decode(v));
         }
         return out;
     }
 
-    /** 简易 GET，采集器推模式下拉配置 / Web 代理进程明细都用它。 */
-    public static String get(String url, Map<String, String> headers, Duration timeout) throws IOException {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(timeout).GET();
-        if (headers != null) {
-            headers.forEach(b::header);
-        }
+    /** Java 8 里没有 decode(String, Charset) 重载。 */
+    private static String decode(String s) {
         try {
-            HttpResponse<String> res = CLIENT.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (res.statusCode() >= 400) {
-                throw new IOException("HTTP " + res.statusCode() + " " + url);
-            }
-            return res.body();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("请求被中断", e);
+            return URLDecoder.decode(s, "UTF-8");
+        } catch (UnsupportedEncodingException e) {
+            throw new IllegalStateException("UTF-8 不可用", e);
         }
     }
 
-    public static String postJson(String url, String json, Map<String, String> headers, Duration timeout) throws IOException {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url))
-                .timeout(timeout)
-                .header("Content-Type", "application/json; charset=utf-8")
-                .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8));
-        if (headers != null) {
-            headers.forEach(b::header);
-        }
+    /** Java 8 版 java.net.http.HttpClient：GET / POST JSON 够用。 */
+    private static String request(String url, String method, String body,
+                                  Map<String, String> headers, Duration timeout) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         try {
-            HttpResponse<String> res = CLIENT.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (res.statusCode() >= 400) {
-                throw new IOException("HTTP " + res.statusCode());
+            conn.setRequestMethod(method);
+            int timeoutMs = timeout == null
+                    ? 3000
+                    : (int) Math.min(Integer.MAX_VALUE, Math.max(1, timeout.toMillis()));
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setInstanceFollowRedirects(true);
+            if (headers != null) {
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    conn.setRequestProperty(e.getKey(), e.getValue());
+                }
             }
-            return res.body();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("请求被中断", e);
+            if (body != null) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                }
+            }
+            int status = conn.getResponseCode();
+            InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            if (in == null) {
+                throw new IOException("HTTP " + status + " " + url);
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream(4096);
+            try (InputStream src = in) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = src.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+            }
+            if (status >= 400) {
+                throw new IOException("HTTP " + status + " " + url);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        } finally {
+            conn.disconnect();
         }
+    }
+
+    /** 简易 GET，采集器推模式下拉配置 / Web 代理进程明细都用它。 */
+    public static String get(String url, Map<String, String> headers, Duration timeout) throws IOException {
+        return request(url, "GET", null, headers, timeout);
+    }
+
+    public static String postJson(String url, String json, Map<String, String> headers, Duration timeout) throws IOException {
+        return request(url, "POST", json, headers, timeout);
     }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pulse one-click launcher for Linux / macOS / Git Bash
-# Finds JDK 21+, builds the jar if missing, then starts pulse-web
+# Finds JDK 8+, builds the jar if missing, then starts pulse-web
 # in embedded mode. Extra WebMain args are passed through, e.g.
 #   ./start.sh --port 8799 --token abc
 # Set PULSE_OPEN=1 to also open the dashboard via java.awt.Desktop.
@@ -15,7 +15,7 @@ PORT=8777
 info() { printf '%s\n' "$*"; }
 die() { printf '[x] %s\n' "$*" >&2; exit 1; }
 
-# Echo the version string only when the candidate is JDK 21+
+# Echo the version string only when the candidate is JDK 8+
 java_major_ok() {
   local bin="$1" ver major
   [[ -x "$bin" ]] || return 1
@@ -27,7 +27,7 @@ java_major_ok() {
     major="${major%%.*}"
   fi
   [[ "$major" =~ ^[0-9]+$ ]] || return 1
-  (( major >= 21 )) || return 1
+  (( major >= 8 )) || return 1
   return 0
 }
 
@@ -39,7 +39,7 @@ try_java() {
   return 1
 }
 
-info '[1/3] Looking for JDK 21+ ...'
+info '[1/3] Looking for JDK 8+ ...'
 
 if [[ -n "${JAVA_HOME:-}" ]]; then
   try_java "$JAVA_HOME/bin/java" || true
@@ -47,14 +47,16 @@ fi
 
 if [[ -z "$JAVA" ]]; then
   for d in \
-    /usr/lib/jvm/java-21* \
-    /usr/lib/jvm/jdk-21* \
-    /usr/lib/jvm/openjdk-21* \
-    /usr/lib/jvm/temurin-21* \
-    /opt/java/jdk-21* \
-    /opt/jdk-21* \
-    "$HOME/.jdks"/jdk-21* \
-    "$HOME/.sdkman/candidates/java"/21*; do
+    /usr/lib/jvm/java-8* \
+    /usr/lib/jvm/jdk-8* \
+    /usr/lib/jvm/jdk1.8* \
+    /usr/lib/jvm/openjdk-8* \
+    /usr/lib/jvm/temurin-8* \
+    /opt/java/jdk-8* \
+    /opt/java/jdk1.8* \
+    /opt/jdk-8* \
+    "$HOME/.jdks"/jdk-8* \
+    "$HOME/.sdkman/candidates/java"/8*; do
     [[ -x "$d/bin/java" ]] || continue
     if try_java "$d/bin/java"; then break; fi
   done
@@ -67,7 +69,7 @@ if [[ -z "$JAVA" ]] && command -v java >/dev/null 2>&1; then
   done < <(type -a -P java 2>/dev/null || command -v java)
 fi
 
-[[ -n "$JAVA" ]] || die 'JDK 21+ not found. Install JDK 21 or set JAVA_HOME, then retry.'
+[[ -n "$JAVA" ]] || die 'JDK 8+ not found. Install JDK 8 or set JAVA_HOME, then retry.'
 info "     Found: $JAVA"
 
 # Let Maven and child processes use the same JDK.
@@ -114,5 +116,4 @@ exec "$JAVA" \
   -Dfile.encoding=UTF-8 \
   -Dstdout.encoding=UTF-8 \
   -Dstderr.encoding=UTF-8 \
-  --enable-native-access=ALL-UNNAMED \
   -jar "$JAR" "${RUN_ARGS[@]}" "$@"

@@ -5,7 +5,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -198,14 +200,14 @@ public final class LinuxProbe implements SystemProbe {
     }
 
     static List<String> readLines(String path) {
-        Path p = Path.of(path);
+        Path p = Paths.get(path);
         if (!Files.isReadable(p)) {
-            return List.of();
+            return Collections.emptyList();
         }
         try {
             return Files.readAllLines(p, StandardCharsets.UTF_8);
         } catch (IOException e) {
-            return List.of();
+            return Collections.emptyList();
         }
     }
 

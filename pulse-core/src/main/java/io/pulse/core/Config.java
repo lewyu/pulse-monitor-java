@@ -6,6 +6,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -63,7 +64,7 @@ public final class Config {
         if (raw != null) {
             for (Object o : raw) {
                 Map<String, Object> m = M.asMap(o);
-                if (m != null && !M.s(m.get("name"), "").isBlank()) {
+                if (m != null && !M.blank(M.s(m.get("name"), ""))) {
                     out.add(m);
                 }
             }
@@ -122,7 +123,7 @@ public final class Config {
             }
             Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
             // pretty() 返回的就是 JSON 文本，不要再过一遍 Json.write（会变成带引号的字符串）
-            Files.writeString(tmp, pretty(snapshot), StandardCharsets.UTF_8);
+            M.writeString(tmp, pretty(snapshot), StandardCharsets.UTF_8);
             try {
                 Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (IOException atomicFailed) {
@@ -137,7 +138,7 @@ public final class Config {
         Map<String, Object> base = defaults();
         if (path != null && Files.isRegularFile(path)) {
             try {
-                String text = Files.readString(path, StandardCharsets.UTF_8);
+                String text = M.readString(path, StandardCharsets.UTF_8);
                 Map<String, Object> loaded = Json.parseObject(text);
                 Map<String, Object> merged = deepMerge(base, loaded);
                 sanitize(merged);
@@ -165,7 +166,7 @@ public final class Config {
                 "cooldown", 60L,
                 "thresholds", th,
                 "watch", new ArrayList<>(),
-                "exclude", new ArrayList<>(List.of("Idle", "System Idle Process", "Memory Compression", "Registry")),
+                "exclude", new ArrayList<>(Arrays.asList("Idle", "System Idle Process", "Memory Compression", "Registry")),
                 "notify_browser", true,
                 "hide_system", true,
                 "mute_until", 0.0);
@@ -180,8 +181,8 @@ public final class Config {
         for (Map.Entry<String, Object> e : patch.entrySet()) {
             Object nv = e.getValue();
             Object ov = out.get(e.getKey());
-            if (nv instanceof Map<?, ?> nm && ov instanceof Map<?, ?> om) {
-                out.put(e.getKey(), deepMerge((Map<String, Object>) om, (Map<String, Object>) nm));
+            if (nv instanceof Map && ov instanceof Map) {
+                out.put(e.getKey(), deepMerge((Map<String, Object>) ov, (Map<String, Object>) nv));
             } else {
                 out.put(e.getKey(), nv);
             }
@@ -196,8 +197,8 @@ public final class Config {
         d.put("cooldown", Math.max(5, M.i(d.get("cooldown"), 60)));
         d.put("mute_until", Math.max(0.0, M.d(d.get("mute_until"), 0)));
 
-        Map<String, Object> th = d.get("thresholds") instanceof Map<?, ?> m
-                ? (Map<String, Object>) m : new LinkedHashMap<>();
+        Map<String, Object> th = d.get("thresholds") instanceof Map
+                ? (Map<String, Object>) d.get("thresholds") : new LinkedHashMap<>();
         Map<String, Object> defTh = M.asMap(defaults().get("thresholds"));
         for (Map.Entry<String, Object> e : defTh.entrySet()) {
             String k = e.getKey();
@@ -256,9 +257,10 @@ public final class Config {
     }
 
     private static String pretty(Object v, int depth) {
-        String pad = "  ".repeat(depth);
-        String padIn = "  ".repeat(depth + 1);
-        if (v instanceof Map<?, ?> m) {
+        String pad = M.repeat("  ", depth);
+        String padIn = M.repeat("  ", depth + 1);
+        if (v instanceof Map) {
+            Map<?, ?> m = (Map<?, ?>) v;
             if (m.isEmpty()) {
                 return "{}";
             }
@@ -274,7 +276,8 @@ public final class Config {
             }
             return sb.append('\n').append(pad).append('}').toString();
         }
-        if (v instanceof List<?> l) {
+        if (v instanceof List) {
+            List<?> l = (List<?>) v;
             if (l.isEmpty()) {
                 return "[]";
             }

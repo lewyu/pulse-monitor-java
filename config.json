@@ -10,7 +10,11 @@
     "alert_all_services": false,
     "sustain_seconds": 4
   },
-  "watch": [],
+  "watch": [
+    {
+      "name": "WorkBuddy.exe"
+    }
+  ],
   "exclude": [
     "Idle",
     "System Idle Process",
