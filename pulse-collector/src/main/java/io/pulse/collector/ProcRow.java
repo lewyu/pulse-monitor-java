@@ -9,6 +9,8 @@ public final class ProcRow {
     public int threads;
     public Integer session;
     public double started;
+    /** 进程启动的 jiffies（Linux 用来识别 PID 复用），Windows 为 0。 */
+    public long startTicks;
     public String status = "";
 
     public ProcRow(int pid) {

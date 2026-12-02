@@ -16,8 +16,13 @@ import java.util.Map;
 /** Linux 进程枚举：扫 /proc，读 stat 拿 CPU 时间 / 线程数 / RSS。 */
 public final class LinuxProcessSource implements ProcessSource {
 
+    /** x86_64 / aarch64 的 USER_HZ 都是 100，可以把 jiffies 换算成秒。 */
     private static final double CLK_TCK = 100.0;
-    private static final long PAGE_SIZE = 4096;
+    /**
+     * 页大小不能写死。aarch64 的 RHEL / CentOS / 麒麟默认 64K 页，按 4K 算会让 RSS 少算 16 倍，
+     * 内存阈值永远不触发。这里用 /proc/self 的 rss 页数与 VmRSS 反推真实页大小。
+     */
+    private static final long PAGE_SIZE = pageSize();
 
     /** Java 8 无 record，用简单不可变类等价替代。 */
     private static final class Parsed {
@@ -128,10 +133,42 @@ public final class LinuxProcessSource implements ProcessSource {
             row.memBytes = Math.max(0, rssPages) * PAGE_SIZE;
             row.threads = threads;
             row.started = bootSeconds + startTicks / CLK_TCK;
+            row.startTicks = startTicks;
             return new Parsed(row, utime + stime, startTicks);
         } catch (RuntimeException e) {
             return null;
         }
+    }
+
+    /** /proc/<pid>/stat 的 rss 是「页数」，用自身的 rss 页数与 VmRSS(kB) 反推页大小。 */
+    private static long pageSize() {
+        try {
+            String stat = M.readString(Paths.get("/proc/self/stat"), StandardCharsets.UTF_8);
+            int open = stat.indexOf('(');
+            int close = stat.lastIndexOf(')');
+            if (open < 0 || close < 0) {
+                return 4096;
+            }
+            String[] rest = stat.substring(close + 2).trim().split("\\s+");
+            long pages = Long.parseLong(rest[21]);
+            long kb = 0;
+            for (String line : LinuxProbe.readLines("/proc/self/status")) {
+                if (line.startsWith("VmRSS:")) {
+                    kb = Long.parseLong(line.substring(6).trim().split("\\s+")[0]);
+                    break;
+                }
+            }
+            if (pages > 0 && kb > 0) {
+                long size = kb * 1024 / pages;
+                // 只接受 4K~64K 的 2 的幂，避免脏数据把口径带偏
+                if (size >= 4096 && size <= 65536 && (size & (size - 1)) == 0) {
+                    return size;
+                }
+            }
+        } catch (RuntimeException | IOException e) {
+            // 读不到就按最常见的 4K 处理
+        }
+        return 4096;
     }
 
     private static double bootTime() {

@@ -18,7 +18,7 @@
 #   ./start-linux.sh start --embedded     只起单进程（Web 内嵌采集器）
 #   ./start-linux.sh --help               查看全部选项
 #
-# 亦可用环境变量设默认值：PULSE_HOST / PULSE_PORT / PULSE_TOKEN /
+# 亦可用环境变量设默认值：PULSE_HOST / PULSE_PORT / PULSE_TOKEN / PULSE_HOST_NAME /
 # PULSE_AGENT_PORT / PULSE_INTERVAL / PULSE_JAVA_HOME
 set -euo pipefail
 
@@ -39,6 +39,7 @@ HOST="${PULSE_HOST:-0.0.0.0}"
 PORT="${PULSE_PORT:-8777}"
 TOKEN="${PULSE_TOKEN:-}"
 AGENT_PORT="${PULSE_AGENT_PORT:-8778}"
+HOST_NAME="${PULSE_HOST_NAME:-}"
 INTERVAL="${PULSE_INTERVAL:-}"
 EMBEDDED=0
 OPEN=0
@@ -67,6 +68,7 @@ Pulse 单机 Linux 一键启动脚本
   --token <s>        接口口令，同时传给 Web 与 Collector
   --config <path>    配置文件路径，默认 ./config.json
   --agent-port <n>   Collector 诊断端口，默认 8778，0 表示关闭
+  --host-name <名字> 上报给面板的主机名，默认取 /etc/hostname；多机部署建议显式指定
   --interval <秒>    Collector 初始采样间隔（双层模式下随后由 Web 配置覆盖）
   --embedded         单进程模式：只起 Web（内嵌采集器），不启动独立 Collector
   --open             启动后尝试打开浏览器（有桌面环境时）
@@ -108,6 +110,8 @@ while (( $# > 0 )); do
     --config=*)    CONFIG="${1#*=}"; mark CONFIG; shift ;;
     --agent-port)  AGENT_PORT="${2:?--agent-port 缺少参数}"; mark AGENT_PORT; shift 2 ;;
     --agent-port=*) AGENT_PORT="${1#*=}"; mark AGENT_PORT; shift ;;
+    --host-name)   HOST_NAME="${2:?--host-name 缺少参数}"; mark HOST_NAME; shift 2 ;;
+    --host-name=*) HOST_NAME="${1#*=}"; mark HOST_NAME; shift ;;
     --interval)    INTERVAL="${2:?--interval 缺少参数}"; mark INTERVAL; shift 2 ;;
     --interval=*)  INTERVAL="${1#*=}"; mark INTERVAL; shift ;;
     --embedded)    EMBEDDED=1; mark EMBEDDED; shift ;;
@@ -130,6 +134,7 @@ load_meta() {
       TOKEN)      has_explicit TOKEN      || TOKEN="$v" ;;
       CONFIG)     has_explicit CONFIG     || CONFIG="$v" ;;
       AGENT_PORT) has_explicit AGENT_PORT || AGENT_PORT="$v" ;;
+      HOST_NAME)  has_explicit HOST_NAME  || HOST_NAME="$v" ;;
       INTERVAL)   has_explicit INTERVAL   || INTERVAL="$v" ;;
       EMBEDDED)   has_explicit EMBEDDED   || EMBEDDED="$v" ;;
     esac
@@ -144,6 +149,7 @@ save_meta() {
     printf 'TOKEN=%s\n' "$TOKEN"
     printf 'CONFIG=%s\n' "$CONFIG"
     printf 'AGENT_PORT=%s\n' "$AGENT_PORT"
+    printf 'HOST_NAME=%s\n' "$HOST_NAME"
     printf 'INTERVAL=%s\n' "$INTERVAL"
     printf 'EMBEDDED=%s\n' "$EMBEDDED"
   } > "$META"
@@ -355,8 +361,14 @@ do_start() {
   local web_cmd=("$java" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8
     -jar "$WEB_JAR" --host "$HOST" --port "$PORT" --config "$CONFIG")
   [[ -n "$TOKEN" ]] && web_cmd+=(--token "$TOKEN")
+  [[ -n "$HOST_NAME" ]] && web_cmd+=(--host-name "$HOST_NAME")
   (( EMBEDDED == 1 )) && web_cmd+=(--embedded)
   (( OPEN == 1 )) && web_cmd+=(--open)
+
+  if [[ "$(id -u 2>/dev/null || printf '0')" != "0" ]]; then
+    warn "当前不是 root：只能读到自己账户进程的 /proc/<pid>/fd 与 exe 软链，"
+    warn "  面板里其他账户服务的「端口 / 路径」会是空的；需要全量请用 sudo 运行。"
+  fi
 
   info "[4/4] 启动中 ..."
   start_one "pulse-web" "$WEB_PID" "$WEB_LOG" "${web_cmd[@]}"
@@ -365,6 +377,7 @@ do_start() {
     local col_cmd=("$java" -Dfile.encoding=UTF-8 -jar "$COLLECTOR_JAR"
       --push-to "http://127.0.0.1:$PORT" --agent-port "$AGENT_PORT")
     [[ -n "$TOKEN" ]] && col_cmd+=(--token "$TOKEN")
+    [[ -n "$HOST_NAME" ]] && col_cmd+=(--host-name "$HOST_NAME")
     [[ -n "$INTERVAL" ]] && col_cmd+=(--interval "$INTERVAL")
     start_one "pulse-collector" "$COLLECTOR_PID" "$COLLECTOR_LOG" "${col_cmd[@]}"
   fi

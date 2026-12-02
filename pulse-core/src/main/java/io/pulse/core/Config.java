@@ -24,6 +24,9 @@ public final class Config {
     /** 超过 50 年即视为永久，用于把时间戳还原成「是否永久」的语义。 */
     public static final double MUTE_FOREVER_MIN = 50.0 * 365 * 24 * 3600;
 
+    /** 阈值口径字段：{@code max}（单实例峰值，默认）或 {@code sum}（所有实例合计）。 */
+    private static final List<String> MODE_KEYS = Arrays.asList("cpu_mode", "mem_mode");
+
     private final Path path;
     private volatile Map<String, Object> data;
     private final Object writeLock = new Object();
@@ -64,9 +67,30 @@ public final class Config {
         if (raw != null) {
             for (Object o : raw) {
                 Map<String, Object> m = M.asMap(o);
-                if (m != null && !M.blank(M.s(m.get("name"), ""))) {
+                if (m != null && (!M.blank(M.s(m.get("name"), ""))
+                        || !M.blank(M.s(m.get("key"), ""))
+                        || !M.blank(M.s(m.get("match"), "")))) {
                     out.add(m);
                 }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 业务线分组：只影响视图（列表可按分组折叠），不参与告警与历史口径。
+     * 按顺序取第一个命中的 {@code match}（正则，作用于 key / 运行物 / 命令 / 展示名）。
+     */
+    public List<Map<String, Object>> groups() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        List<Object> raw = M.asList(data.get("groups"));
+        if (raw != null) {
+            for (Object o : raw) {
+                Map<String, Object> m = M.asMap(o);
+                if (m == null || M.blank(M.s(m.get("name"), ""))) {
+                    continue;
+                }
+                out.add(m);
             }
         }
         return out;
@@ -159,13 +183,18 @@ public final class Config {
                 "disk", 90.0,
                 "service_cpu", 60.0,
                 "service_mem_mb", 1024.0,
+                "cpu_mode", "max",
+                "mem_mode", "max",
                 "alert_all_services", false,
-                "sustain_seconds", 4.0);
+                "sustain_seconds", 4.0,
+                // 实例数与期望不一致时的防抖：发布重启会短暂少实例，别刚少一个就报
+                "instance_sustain_seconds", 15.0);
         return M.of(
                 "interval", 2.0,
                 "cooldown", 60L,
                 "thresholds", th,
                 "watch", new ArrayList<>(),
+                "groups", new ArrayList<>(),
                 "exclude", new ArrayList<>(Arrays.asList("Idle", "System Idle Process", "Memory Compression", "Registry")),
                 "notify_browser", true,
                 "hide_system", true,
@@ -190,6 +219,11 @@ public final class Config {
         return out;
     }
 
+    /** 把外部输入收敛成 max / sum：写错、留空、大小写混写都按默认的 max 处理。 */
+    public static String mode(Object raw) {
+        return "sum".equals(M.s(raw, "").trim().toLowerCase()) ? "sum" : "max";
+    }
+
     /** 把外部输入收敛到合理范围，避免页面填个 0.001 把机器采爆。 */
     @SuppressWarnings("unchecked")
     private static void sanitize(Map<String, Object> d) {
@@ -203,13 +237,20 @@ public final class Config {
         for (Map.Entry<String, Object> e : defTh.entrySet()) {
             String k = e.getKey();
             Object def = e.getValue();
+            if (MODE_KEYS.contains(k)) {
+                continue; // 字符串枚举，走下面单独归一，不能被 M.d 变成 0
+            }
             if (def instanceof Boolean) {
                 th.put(k, M.b(th.get(k), (Boolean) def));
             } else {
                 th.put(k, M.d(th.get(k), M.d(def, 0)));
             }
         }
+        th.put("cpu_mode", mode(th.get("cpu_mode")));
+        th.put("mem_mode", mode(th.get("mem_mode")));
         th.put("sustain_seconds", Math.min(600.0, Math.max(0.0, M.d(th.get("sustain_seconds"), 4.0))));
+        th.put("instance_sustain_seconds",
+                Math.min(3600.0, Math.max(0.0, M.d(th.get("instance_sustain_seconds"), 15.0))));
         d.put("thresholds", th);
 
         List<Object> watchOut = new ArrayList<>();
@@ -221,20 +262,66 @@ public final class Config {
                     continue;
                 }
                 String name = M.s(item.get("name"), "").trim();
-                if (name.isEmpty()) {
+                String key = M.s(item.get("key"), "").trim();
+                String match = M.s(item.get("match"), "").trim();
+                if (name.isEmpty() && key.isEmpty() && match.isEmpty()) {
                     continue;
                 }
-                Map<String, Object> entry = M.of("name", name);
+                Map<String, Object> entry = M.of();
+                if (!key.isEmpty()) {
+                    entry.put("key", key);
+                }
+                if (!name.isEmpty()) {
+                    entry.put("name", name);
+                }
+                if (!match.isEmpty()) {
+                    entry.put("match", match);
+                }
                 for (String f : new String[]{"cpu", "mem_mb"}) {
                     Object v = item.get(f);
                     if (v != null && !"".equals(v)) {
                         entry.put(f, M.d(v, 0));
                     }
                 }
+                for (String f : MODE_KEYS) {
+                    String v = M.s(item.get(f), "").trim();
+                    if (!v.isEmpty()) {
+                        entry.put(f, mode(v));
+                    }
+                }
+                // 期望实例数：0 / 留空 = 不检查。写成字符串或 expect 简写都接受
+                Object expectRaw = item.containsKey("expected_instances")
+                        ? item.get("expected_instances") : item.get("expect");
+                int expect = (int) Math.max(0, Math.min(10000, M.l(expectRaw, 0)));
+                if (expect > 0) {
+                    entry.put("expected_instances", expect);
+                }
                 watchOut.add(entry);
             }
         }
         d.put("watch", watchOut);
+
+        List<Object> groups = new ArrayList<>();
+        List<Object> rawGroups = M.asList(d.get("groups"));
+        if (rawGroups != null) {
+            for (Object o : rawGroups) {
+                Map<String, Object> item = M.asMap(o);
+                if (item == null) {
+                    continue;
+                }
+                String name = M.s(item.get("name"), "").trim();
+                String match = M.s(item.get("match"), "").trim();
+                if (name.isEmpty()) {
+                    continue;
+                }
+                Map<String, Object> entry = M.of("name", name);
+                if (!match.isEmpty()) {
+                    entry.put("match", match);
+                }
+                groups.add(entry);
+            }
+        }
+        d.put("groups", groups);
 
         List<Object> ex = new ArrayList<>();
         List<Object> rawEx = M.asList(d.get("exclude"));

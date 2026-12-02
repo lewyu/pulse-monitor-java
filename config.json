@@ -1,5 +1,5 @@
 {
-  "interval": 3,
+  "interval": 1,
   "cooldown": 60,
   "thresholds": {
     "system_cpu": 85,
@@ -7,14 +7,30 @@
     "disk": 90,
     "service_cpu": 60,
     "service_mem_mb": 1024,
+    "cpu_mode": "max",
+    "mem_mode": "max",
     "alert_all_services": false,
-    "sustain_seconds": 4
+    "sustain_seconds": 4,
+    "instance_sustain_seconds": 15
   },
   "watch": [
     {
       "name": "WorkBuddy.exe"
+    },
+    {
+      "key": "comm:python.exe",
+      "name": "python.exe"
+    },
+    {
+      "key": "comm:Weixin.exe",
+      "name": "Weixin.exe"
+    },
+    {
+      "key": "comm:idea64.exe",
+      "name": "idea64.exe"
     }
   ],
+  "groups": [],
   "exclude": [
     "Idle",
     "System Idle Process",
@@ -23,5 +39,5 @@
   ],
   "notify_browser": true,
   "hide_system": true,
-  "mute_until": 0
+  "mute_until": 1796212299.451
 }

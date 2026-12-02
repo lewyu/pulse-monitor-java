@@ -66,26 +66,27 @@ public final class AgentServer {
 
     private void detail(HttpExchange ex) {
         Map<String, String> q = Http.query(ex.getRequestURI());
-        String name = q.getOrDefault("name", "");
+        String key = q.containsKey("key") ? q.get("key") : q.getOrDefault("name", "");
         Map<String, Object> snap = engine.snapshot();
         if (snap == null) {
             Http.error(ex, 503, "数据尚未就绪");
             return;
         }
-        if (name.isEmpty()) {
-            Http.error(ex, 400, "name 不能为空");
+        if (key.isEmpty()) {
+            Http.error(ex, 400, "key 不能为空");
             return;
         }
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> services = (List<Map<String, Object>>) snap.get("services");
         Map<String, Object> svc = services.stream()
-                .filter(s -> name.equals(M.s(s.get("name"), "")))
+                .filter(s -> key.equals(M.s(s.get("key"), "")) || key.equals(M.s(s.get("name"), "")))
                 .findFirst().orElse(null);
         if (svc == null) {
             Http.error(ex, 404, "未找到该服务");
             return;
         }
-        Http.sendJson(ex, 200, M.of("service", svc, "processes", engine.processes(name)));
+        Http.sendJson(ex, 200, M.of("service", svc,
+                "processes", engine.processes(M.s(svc.get("key"), key))));
     }
 
     /** 诊断用：直接打印一份快照。 */

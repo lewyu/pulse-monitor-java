@@ -49,6 +49,10 @@ public final class CollectorMain {
                 case "--token":
                     token = args[++i];
                     break;
+                case "--host-name":
+                    // 多机部署时主机名是 (host, key) 的主键，允许显式覆盖（容器里尤其需要）
+                    System.setProperty("pulse.host", args[++i]);
+                    break;
                 case "--once":
                     once = true;
                     break;
@@ -76,6 +80,10 @@ public final class CollectorMain {
             agent = new AgentServer(engine, agentHost, agentPort);
             agent.start();
             engine.setAgentPort(agentPort);
+            if (!isLoopback(agentHost)) {
+                System.err.println("[pulse-collector] 诊断端点绑定在 " + agentHost + ":" + agentPort
+                        + "，该端口没有鉴权（/snapshot、/detail 会暴露进程命令行），请用防火墙限制来源。");
+            }
         }
         engine.start();
 
@@ -159,6 +167,10 @@ public final class CollectorMain {
         }
     }
 
+    private static boolean isLoopback(String host) {
+        return "127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host);
+    }
+
     private static String strip(String url) {
         return url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
     }
@@ -168,7 +180,8 @@ public final class CollectorMain {
                 + "\n"
                 + "  --push-to <url>     推送到 Web 层，例如 http://127.0.0.1:8777\n"
                 + "  --agent-port <n>    本机诊断端口，默认 8778，0 表示关闭\n"
-                + "  --agent-host <ip>   诊断端点绑定地址，默认 127.0.0.1\n"
+                + "  --agent-host <ip>   诊断端点绑定地址，默认 0.0.0.0（Web 需回连 /detail；仅本机用 127.0.0.1）\n"
+                + "  --host-name <名字>  上报给面板的主机名，默认取 /etc/hostname 或 $HOSTNAME\n"
                 + "  --interval <秒>     初始采样间隔，默认 2（推模式下会被 Web 配置覆盖）\n"
                 + "  --token <口令>      与 Web 层 PULSE_TOKEN 一致时自动带上 x-token\n"
                 + "  --once              只采一次并打印 JSON，便于排查");

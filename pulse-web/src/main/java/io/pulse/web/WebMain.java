@@ -65,6 +65,10 @@ public final class WebMain {
                 case "--token":
                     token = args[++i];
                     break;
+                case "--host-name":
+                    // 仅内嵌模式有意义：单机部署时主机名也会进 (host, key)
+                    System.setProperty("pulse.host", args[++i]);
+                    break;
                 case "-h":
                 case "--help":
                     printHelp();
@@ -74,6 +78,11 @@ public final class WebMain {
                     printHelp();
                     System.exit(2);
             }
+        }
+
+        if (M.blank(token) && ("0.0.0.0".equals(host) || "::".equals(host))) {
+            System.err.println("[pulse-web] 未设置 PULSE_TOKEN / --token：面板与 /api/*（含改配置、静音）"
+                    + "对所有能访问该端口的人开放；公网或办公网部署请加口令，或用防火墙限制来源。");
         }
 
         Config config = new Config(Paths.get(configPath));
@@ -124,9 +133,7 @@ public final class WebMain {
         }));
     }
 
-    /**
-     * 内嵌模式：把采样结果喂给 Hub，同时跟随配置文件里的采样间隔。
-     */
+    /** 内嵌模式：把采样结果喂给 Hub，同时跟随配置文件里的采样间隔。 */
     private static void startEmbedded(Engine engine, Config config) {
         engine.start();
         Thread feeder = new Thread(() -> {
@@ -187,14 +194,23 @@ public final class WebMain {
 
     private static void routeApi(HttpExchange exchange, String path) throws IOException {
         String method = exchange.getRequestMethod();
+        Map<String, String> q = Http.query(exchange.getRequestURI());
+        // 多主机：所有读接口都接受 host 参数，空则用最近一次推送的机器（单机部署行为不变）
+        String hostParam = q.getOrDefault("host", "");
         switch (path) {
             case "/api/health":
                 Http.sendJson(exchange, 200, health());
                 break;
+            case "/api/hosts":
+                Http.sendJson(exchange, 200, M.of(
+                        "hosts", hub.hostsInfo(),
+                        "active", hub.activeHostName() == null ? "" : hub.activeHostName()));
+                break;
             case "/api/snapshot":
-                Map<String, Object> snap = hub.snapshot();
+                Map<String, Object> snap = hub.snapshot(hostParam);
                 if (snap == null) {
-                    Http.error(exchange, 503, "正在等待采集数据，请稍候");
+                    Http.error(exchange, 503, M.blank(hostParam)
+                            ? "正在等待采集数据，请稍候" : "主机 " + hostParam + " 暂无数据");
                     return;
                 }
                 Http.sendJson(exchange, 200, snap);
@@ -203,13 +219,14 @@ public final class WebMain {
                 sse.handle(exchange);
                 break;
             case "/api/history":
-                Map<String, String> q = Http.query(exchange.getRequestURI());
-                String name = q.getOrDefault("name", "__system__");
+                // 老前端传 name，新前端传 key；__system__ 是整机曲线
+                String id = q.containsKey("key") ? q.get("key") : q.getOrDefault("name", "__system__");
                 int limit = (int) M.l(q.getOrDefault("limit", "180"), 180);
-                Http.sendJson(exchange, 200, M.of("name", name, "points", hub.history(name, limit)));
+                Http.sendJson(exchange, 200, M.of("key", id, "host", hostParam,
+                        "points", hub.history(hostParam, id, limit)));
                 break;
             case "/api/service":
-                serviceDetail(exchange);
+                serviceDetail(exchange, hostParam);
                 break;
             case "/api/config":
                 if ("POST".equals(method)) {
@@ -262,62 +279,90 @@ public final class WebMain {
         out.put("has_data", snap != null);
         out.put("source", snap == null ? "" : M.s(snap.get("source"), ""));
         out.put("hosts", hub.hostNames());
+        out.put("host_list", hub.hostsInfo());
+        out.put("active_host", hub.activeHostName() == null ? "" : hub.activeHostName());
         out.put("sse_clients", sse.size());
         out.put("error", snap == null ? "" : M.s(snap.get("error"), ""));
         return out;
     }
 
-    private static void serviceDetail(HttpExchange exchange) throws IOException {
+    private static void serviceDetail(HttpExchange exchange, String host) throws IOException {
         Map<String, String> q = Http.query(exchange.getRequestURI());
-        String name = q.getOrDefault("name", "");
-        Map<String, Object> snap = hub.snapshot();
+        String key = q.containsKey("key") ? q.get("key") : q.getOrDefault("name", "");
+        Map<String, Object> snap = hub.snapshot(host);
         if (snap == null) {
             Http.error(exchange, 503, "数据尚未就绪");
             return;
         }
-        if (M.blank(name)) {
-            Http.error(exchange, 400, "name 不能为空");
+        if (M.blank(key)) {
+            Http.error(exchange, 400, "key 不能为空");
             return;
         }
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> services = (List<Map<String, Object>>) snap.get("services");
         Map<String, Object> svc = services.stream()
-                .filter(s -> name.equals(M.s(s.get("name"), "")))
+                .filter(s -> key.equals(M.s(s.get("key"), "")) || key.equals(M.s(s.get("name"), "")))
                 .findFirst().orElse(null);
         if (svc == null) {
             Http.error(exchange, 404, "未找到该服务");
             return;
         }
-        Http.sendJson(exchange, 200, M.of("service", svc, "processes", hub.processes(name)));
+        Http.sendJson(exchange, 200, M.of("service", svc,
+                "processes", hub.processes(host, M.s(svc.get("key"), key))));
     }
 
+    /** 监控名单支持三种寻址：key（最稳定）、match 正则（批量纳入）、name（旧格式）。 */
     private static Map<String, Object> addWatch(Map<String, Object> body) {
+        String key = M.s(body.get("key"), "").trim();
         String name = M.s(body.get("name"), "").trim();
-        if (name.isEmpty()) {
-            return M.of("ok", false, "detail", "name 不能为空");
+        String match = M.s(body.get("match"), "").trim();
+        if (key.isEmpty() && name.isEmpty() && match.isEmpty()) {
+            return M.of("ok", false, "detail", "key / name / match 至少填一个");
         }
         List<Object> watch = new ArrayList<>();
         for (Map<String, Object> w : CONFIG.watch()) {
-            if (!name.equals(M.s(w.get("name"), ""))) {
+            boolean same = !key.isEmpty()
+                    ? key.equals(M.s(w.get("key"), "")) || key.equals(M.s(w.get("name"), ""))
+                    : name.equals(M.s(w.get("name"), "")) || name.equals(M.s(w.get("key"), ""));
+            if (!same) {
                 watch.add(w);
             }
         }
-        Map<String, Object> entry = M.of("name", name);
+        Map<String, Object> entry = M.of();
+        if (!key.isEmpty()) {
+            entry.put("key", key);
+        }
+        if (!name.isEmpty()) {
+            entry.put("name", name);
+        }
+        if (!match.isEmpty()) {
+            entry.put("match", match);
+        }
         for (String f : new String[]{"cpu", "mem_mb"}) {
             Object v = body.get(f);
             if (v != null && !"".equals(v)) {
                 entry.put(f, M.d(v, 0));
             }
         }
+        for (String f : new String[]{"cpu_mode", "mem_mode"}) {
+            String v = M.s(body.get(f), "").trim();
+            if (!v.isEmpty()) {
+                entry.put(f, Config.mode(v));
+            }
+        }
+        int expect = (int) Math.max(0, Math.min(10000, M.l(body.get("expected_instances"), 0)));
+        if (expect > 0) {
+            entry.put("expected_instances", expect);
+        }
         watch.add(entry);
         Map<String, Object> updated = CONFIG.update(M.of("watch", watch));
         return M.of("ok", true, "watch", updated.get("watch"));
     }
 
-    private static Map<String, Object> removeWatch(String name) {
+    private static Map<String, Object> removeWatch(String id) {
         List<Object> watch = new ArrayList<>();
         for (Map<String, Object> w : CONFIG.watch()) {
-            if (!name.equals(M.s(w.get("name"), ""))) {
+            if (!id.equals(M.s(w.get("key"), "")) && !id.equals(M.s(w.get("name"), ""))) {
                 watch.add(w);
             }
         }
@@ -332,7 +377,7 @@ public final class WebMain {
         if (Double.isNaN(minutes)) {
             minutes = 0;
         }
-        AlertEngine.MuteResult res = hub.alerts().setMute(minutes, forever);
+        AlertEngine.MuteResult res = hub.setMute(minutes, forever);
         double now = System.currentTimeMillis() / 1000.0;
         return M.of(
                 "ok", true,
@@ -401,11 +446,12 @@ public final class WebMain {
     private static void printHelp() {
         System.out.println("Pulse Web\n"
                 + "\n"
-                + "  --host <ip>       监听地址，服务器上用 0.0.0.0，默认 127.0.0.1\n"
+                + "  --host <ip>       监听地址，默认 0.0.0.0（所有网卡；仅本机访问用 127.0.0.1）\n"
                 + "  --port <n>        端口，默认 8777\n"
                 + "  --embedded        单进程模式：内置采集器，不用另外启动 pulse-collector\n"
                 + "  --config <path>   配置文件路径，默认 config.json\n"
                 + "  --token <口令>    启用后 /api/* 需要 x-token 或 ?token=\n"
+                + "  --host-name <名字> 内嵌模式下上报的主机名，默认取 /etc/hostname 或 $HOSTNAME\n"
                 + "  --open            启动后打开浏览器");
     }
 }
