@@ -71,6 +71,9 @@
   <symbol id="i-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
     <path d="M20 11a8 8 0 1 0-2.3 6.3" /><path d="M20 4.5V11h-6.5" />
   </symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M6.5 9.5L12 15l5.5-5.5" />
+  </symbol>
   <symbol id="i-server" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
     <rect x="3" y="4" width="18" height="7" rx="2" />
     <rect x="3" y="13" width="18" height="7" rx="2" />
@@ -91,6 +94,7 @@
       <svg class="ico"><use href="#i-server" /></svg>
       <select id="hostSel" aria-label="选择主机"></select>
     </label>
+    <span class="pill warn hide" id="portWarn" title="端口识别不完整，实例身份会缺失">端口不全</span>
     <span class="pill" id="connPill"><i class="dot"></i><span id="connText">连接中</span></span>
     <div class="mute-wrap">
       <button class="icon-btn" id="muteBtn" title="静音告警（M）"><svg class="ico"><use href="#i-bell" /></svg></button>
@@ -195,7 +199,7 @@
             <th class="sortable col-name" data-sort="name" title="多实例服务点名称前的 ▸ 可展开实例子表">服务名</th>
             <th class="sortable" data-sort="cpu" title="默认显示单实例峰值；多实例时悬停可见合计与均值">CPU</th>
             <th class="sortable" data-sort="mem_mb" title="默认显示单实例峰值；多实例时悬停可见合计与均值">内存</th>
-            <th>端口</th>
+            <th title="实心 = 已纳入「监控端口」；虚线圈 = 属于某个「端口分组」">端口</th>
             <th class="sortable" data-sort="count" title="配置了期望实例数时显示「当前/期望」，偏离会告警">实例</th>
             <th>启动于</th>
             <th>账户</th>
@@ -209,6 +213,26 @@
     </div>
 
     <div class="tab-body hidden" id="tabEvents">
+      <div class="ev-bar">
+        <div class="ev-seg" id="evFilter" role="group" aria-label="按级别筛选">
+          <button type="button" class="on" data-lvl="all">全部<b id="evNall">0</b></button>
+          <button type="button" data-lvl="critical">严重<b id="evNcritical">0</b></button>
+          <button type="button" data-lvl="warn">警告<b id="evNwarn">0</b></button>
+          <button type="button" data-lvl="info">提示<b id="evNinfo">0</b></button>
+        </div>
+        <label class="search ev-search">
+          <svg class="ico"><use href="#i-search" /></svg>
+          <input id="evSearch" type="search" placeholder="搜服务 / 端口 / 关键词" />
+        </label>
+        <label class="check" title="同一条告警的持续上报合并成一行，标注次数与时间范围">
+          <input type="checkbox" id="evMerge" checked /> 合并重复
+        </label>
+        <span class="ev-window" id="evWindow">每台主机保留最近 200 条 · 重启后清空</span>
+        <span class="ev-note" id="evNote">—</span>
+        <button class="icon-btn sm" id="evExport" title="导出告警记录 CSV">
+          <svg class="ico"><use href="#i-download" /></svg>
+        </button>
+      </div>
       <ul class="event-list" id="eventList"><li class="empty">暂无告警记录</li></ul>
     </div>
   </section>
@@ -308,9 +332,33 @@
 
       <section class="sec">
         <div class="sec-head">
+          <h3>端口告警</h3>
+          <p>积压阈值默认关闭，填了才判「连接排满队列」；端口消失按秒数确认</p>
+        </div>
+        <div class="grid-3">
+          <label class="field"><span>端口积压阈值</span>
+            <span class="inp"><input type="number" id="thPortBacklog" min="0" max="1000000" step="10" /><i>连接</i></span>
+          </label>
+          <label class="field"><span>积压持续才告警</span>
+            <span class="inp"><input type="number" id="thPortSustain" min="0" max="3600" step="1" /><i>秒</i></span>
+          </label>
+          <label class="field"><span>端口消失判定</span>
+            <span class="inp"><input type="number" id="thPortGap" min="0" max="3600" step="1" /><i>秒</i></span>
+          </label>
+        </div>
+      </section>
+
+      <section class="sec">
+        <div class="sec-head">
           <h3>生效范围与通知</h3>
           <p>只决定哪些服务告警、怎么提醒，不影响采集</p>
         </div>
+        <div class="grid-2">
+          <label class="field"><span>告警记录保留条数</span>
+            <span class="inp"><input type="number" id="setEventLimit" min="40" max="1000" step="10" value="200" /><i>条</i></span>
+          </label>
+        </div>
+        <p class="note">每台主机独立保留最近这些告警事件，超出后淘汰最旧记录；仅在内存中，重启后清空。</p>
         <div class="opt-list">
           <label class="opt">
             <input type="checkbox" id="thAlertAll" />
@@ -330,11 +378,11 @@
       <section class="sec">
         <div class="sec-head">
           <h3>监控名单</h3>
-          <p>阈值留空则用上面的默认值；「实例数」填了才检查实际数量是否偏离</p>
+          <p>阈值留空则用上面的默认值；「实例数 / 端口数」填了才检查实际数量是否偏离</p>
         </div>
         <div class="watch-list">
           <div class="watch-head">
-            <span>服务</span><span>CPU %</span><span>内存 MB</span><span>实例数</span><span></span>
+            <span>服务</span><span>CPU %</span><span>内存 MB</span><span>实例数</span><span>端口数</span><span></span>
           </div>
           <div id="watchList"></div>
         </div>
@@ -342,6 +390,11 @@
           <input id="watchRuleInput" type="text" placeholder="按路径 / 启动命令正则批量纳入，如 /opt/pay/.*\.jar" />
           <button class="btn ghost" id="watchRuleAdd" type="button">添加规则</button>
         </div>
+        <ul class="note note-list">
+          <li><b>留空 = 该服务的全部端口。</b>填了之后，端口消失、端口积压、端口数偏离都只在标签上的端口里判。</li>
+          <li>输入框可下拉选「这条规则命中的服务」当前的端口，也能直接手填 <code>8080</code>；添加后是标签，点标签展开该端口的独立阈值（不填就走服务级）。</li>
+          <li>被前面规则覆盖的规则会显示「暂无实例」——同一个服务只用第一条规则的阈值。</li>
+        </ul>
       </section>
 
       <section class="sec">
@@ -361,6 +414,25 @@
           <button class="btn ghost" id="groupAdd" type="button">添加业务线</button>
         </div>
         <p class="biz-sum" id="groupSummary"></p>
+      </section>
+
+      <section class="sec">
+        <div class="sec-head">
+          <h3>端口分组</h3>
+          <p>按监听端口把服务归组：优先级高于「业务线」正则，只影响列表折叠与筛选，不影响告警</p>
+        </div>
+        <div class="biz-list">
+          <div class="biz-head pg-head">
+            <span>分组</span><span>端口（可下拉选，也可手填）</span><span>命中</span><span></span>
+          </div>
+          <div id="portGroupList"></div>
+        </div>
+        <div class="biz-add pg-add-row">
+          <input id="portGroupNameInput" type="text" placeholder="名称，如 中间件" />
+          <button class="btn ghost" id="portGroupAdd" type="button">添加分组</button>
+        </div>
+        <p class="biz-sum" id="portGroupSummary"></p>
+        <datalist id="bizPortList"></datalist>
       </section>
 
       <p class="note"><b>口径说明</b>服务 CPU 为相对单核百分比（100% = 占满 1 核，多线程可超过 100%），顶部卡片是整机占比。

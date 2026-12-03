@@ -1,21 +1,291 @@
 @echo off
-rem Pulse é‡‡é›†å™¨ â€”â€” ç‹¬ç«‹è¿›ç¨‹ï¼ŒæŠŠæ•°æ®æŽ¨ç»™ Web å±‚
-rem ç”¨æ³•ï¼šstart-collector.cmd [Web åœ°å€]ï¼Œé»˜è®¤ http://127.0.0.1:8777
-setlocal
+rem ============================================================
+rem  Pulse ²É¼¯Æ÷£¨Windows£©¡ª¡ª Ö»ÅÜ²É¼¯Æ÷£¬°ÑÊý¾ÝÍÆ¸ø Web ²ã
+rem
+rem  ²ÎÊýÓë Linux °æ start-collector.sh ±£³ÖÒ»ÖÂ£º
+rem    start-collector.cmd --push-to http://10.0.0.5:8777 --token secret --host-name web-01
+rem    start-collector.cmd once        Ç°Ì¨²ÉÒ»´Î²¢´òÓ¡ JSON£¨²»ÍÆËÍ£¬ÅÅ²é²É¼¯±¾Éí£©
+rem    start-collector.cmd --help
+rem
+rem  Ç°Ì¨ÔËÐÐ£ºCtrl+C »ò¹Ø´°¿Ú¼´Í£Ö¹£»¿ª»ú×ÔÆôÇëÓÃ¡¸ÈÎÎñ¼Æ»®³ÌÐò¡¹¡£
+rem  ------------------------------------------------------------
+rem  ÖØÒª£º±¾ÎÄ¼þ±ØÐë±£³Ö CRLF »»ÐÐ + GBK(936) ±àÂë¡£
+rem  cmd.exe ¶Á LF ½áÎ²µÄÅú´¦Àí»á¶ª×Ö·û£¨rem / cd / echo ¶¼»á±»²ð»µ£©£¬
+rem  UTF-8 µÄÖÐÎÄÔÚÖÐÎÄ¿ØÖÆÌ¨»áÏÔÊ¾³ÉÂÒÂë¡£ÓÃ±à¼­Æ÷Áí´æÊ±±ð¸ÄÕâÁ½Ïî¡£
+rem ============================================================
+setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 
-set "JAVA=java"
-if defined JAVA_HOME if exist "%JAVA_HOME%\bin\java.exe" set "JAVA=%JAVA_HOME%\bin\java.exe"
-
-set "TARGET=%~1"
+set "ROOT=%~dp0"
+set "TARGET=%PULSE_PUSH_TO%"
 if "%TARGET%"=="" set "TARGET=http://127.0.0.1:8777"
+set "TOKEN=%PULSE_TOKEN%"
+set "MYHOST=%PULSE_HOST_NAME%"
+set "AGENT_PORT=%PULSE_AGENT_PORT%"
+if "%AGENT_PORT%"=="" set "AGENT_PORT=8778"
+set "AGENT_HOST=%PULSE_AGENT_HOST%"
+if "%AGENT_HOST%"=="" set "AGENT_HOST=0.0.0.0"
+set "INTERVAL=%PULSE_INTERVAL%"
+set "MODE=start"
+set "NO_BUILD=0"
+set "DO_PAUSE=1"
+if /i "%PULSE_NO_PAUSE%"=="1" set "DO_PAUSE=0"
 
-if not exist "pulse-collector\target\pulse-collector.jar" (
-  echo [x] è¿˜æ²¡æž„å»ºï¼Œè¯·å…ˆåŒå‡» build.cmd
-  pause
-  exit /b 1
+rem ------------------------------------------------ ²ÎÊý½âÎö
+rem Ö§³Ö --key value Óë --key=value Á½ÖÖÐ´·¨£»µ¥¶ÀÒ»¸ö URL ÊÓÎª --push-to
+:parse
+if "%~1"=="" goto parsed
+set "A=%~1"
+set "HAS_EQ="
+set "EQV="
+if not "!A:~0,2!"=="--" goto no_split
+rem Ö»ÓÐÕæµÄ´øµÈºÅ¡¢ÇÒµÈºÅºóÓÐÖµÊ±²Å²ð³É key/value£¨--token= ÕâÖÖ¿ÕÖµÈÔ°´È±²Î´¦Àí£©
+for /f "tokens=1,* delims==" %%X in ("!A!") do (
+  if not "%%Y"=="" (
+    set "A=%%X"
+    set "EQV=%%Y"
+    set "HAS_EQ=1"
+  )
+)
+:no_split
+if /i "!A!"=="-h" goto usage
+if /i "!A!"=="--help" goto usage
+if /i "!A!"=="/?" goto usage
+if /i "!A!"=="once" goto mode_once
+if /i "!A!"=="--once" goto mode_once
+if /i "!A!"=="--no-build" goto opt_nobuild
+if /i "!A!"=="--push-to" goto opt_push
+if /i "!A!"=="--token" goto opt_token
+if /i "!A!"=="--host-name" goto opt_host
+if /i "!A!"=="--agent-port" goto opt_aport
+if /i "!A!"=="--agent-host" goto opt_ahost
+if /i "!A!"=="--interval" goto opt_interval
+if "!A:~0,1!"=="-" goto unknown
+set "TARGET=!A!"
+shift
+goto parse
+
+:opt_push
+set "VAL=%~2"
+if defined HAS_EQ set "VAL=!EQV!"
+if "!VAL!"=="" goto miss_val
+set "TARGET=!VAL!"
+goto consume
+
+:opt_token
+set "VAL=%~2"
+if defined HAS_EQ set "VAL=!EQV!"
+if "!VAL!"=="" goto miss_val
+set "TOKEN=!VAL!"
+goto consume
+
+:opt_host
+set "VAL=%~2"
+if defined HAS_EQ set "VAL=!EQV!"
+if "!VAL!"=="" goto miss_val
+set "MYHOST=!VAL!"
+goto consume
+
+:opt_aport
+set "VAL=%~2"
+if defined HAS_EQ set "VAL=!EQV!"
+if "!VAL!"=="" goto miss_val
+set "AGENT_PORT=!VAL!"
+goto consume
+
+:opt_ahost
+set "VAL=%~2"
+if defined HAS_EQ set "VAL=!EQV!"
+if "!VAL!"=="" goto miss_val
+set "AGENT_HOST=!VAL!"
+goto consume
+
+:opt_interval
+set "VAL=%~2"
+if defined HAS_EQ set "VAL=!EQV!"
+if "!VAL!"=="" goto miss_val
+set "INTERVAL=!VAL!"
+goto consume
+
+:consume
+if defined HAS_EQ (set "HAS_EQ=" & shift) else (shift & shift)
+goto parse
+
+:mode_once
+set "MODE=once"
+shift
+goto parse
+
+:opt_nobuild
+set "NO_BUILD=1"
+shift
+goto parse
+
+:unknown
+echo [x] Î´Öª²ÎÊý: %~1
+echo     ÓÃ --help ²é¿´ÓÃ·¨
+goto fail
+
+:miss_val
+echo [x] !A! ºóÃæÈ±ÉÙÈ¡Öµ
+goto fail
+
+rem ------------------------------------------------ ²ÎÊý¼ì²é
+:parsed
+if "!TARGET:~-1!"=="/" set "TARGET=!TARGET:~0,-1!"
+if /i not "!TARGET:~0,4!"=="http" (
+  echo [x] Web µØÖ·ÒªÒÔ http:// ¿ªÍ·£¬µ±Ç°ÊÇ: !TARGET!
+  echo     Àý: --push-to http://10.0.0.5:8777
+  goto fail
+)
+set "PORTBAD="
+if "!AGENT_PORT!"=="" set "PORTBAD=1"
+for /f "delims=0123456789" %%A in ("!AGENT_PORT!") do set "PORTBAD=1"
+if defined PORTBAD (
+  echo [x] --agent-port ±ØÐëÊÇÊý×Ö£¨0 ±íÊ¾¹Ø±ÕÕï¶Ï¶Ëµã£©£¬µ±Ç°ÊÇ: !AGENT_PORT!
+  goto fail
 )
 
-echo æŽ¨é€åˆ° %TARGET%
-"%JAVA%" -jar "pulse-collector\target\pulse-collector.jar" --push-to "%TARGET%" --agent-port 8778
-pause
+echo [1/4] ²éÕÒ JDK 8+ ...
+set "JAVA="
+if defined JAVA_HOME call :tryJava "%JAVA_HOME%\bin\java.exe"
+if not defined JAVA if defined JAVA_HOME call :tryJava "%JAVA_HOME%\java.exe"
+if not defined JAVA for /d %%D in ("%ProgramFiles%\Java\jdk1.8*") do if not defined JAVA call :tryJava "%%~D\bin\java.exe"
+if not defined JAVA for /d %%D in ("%ProgramFiles%\Java\jdk-8*") do if not defined JAVA call :tryJava "%%~D\bin\java.exe"
+if not defined JAVA for /d %%D in ("%ProgramFiles(x86)%\Java\jdk1.8*") do if not defined JAVA call :tryJava "%%~D\bin\java.exe"
+if not defined JAVA for /d %%D in ("%LOCALAPPDATA%\Programs\Eclipse Adoptium\jdk-8*") do if not defined JAVA call :tryJava "%%~D\bin\java.exe"
+if not defined JAVA for /d %%D in ("%LOCALAPPDATA%\Programs\Microsoft\jdk-8*") do if not defined JAVA call :tryJava "%%~D\bin\java.exe"
+if not defined JAVA for /d %%D in ("%USERPROFILE%\.jdks\jdk-8*") do if not defined JAVA call :tryJava "%%~D\bin\java.exe"
+if not defined JAVA for /f "delims=" %%P in ('where java 2^>nul') do if not defined JAVA call :tryJava "%%P"
+if not defined JAVA (
+  echo [x] Î´ÕÒµ½ JDK 8+¡£°²×° JDK 8 »òÉèÖÃ JAVA_HOME ºóÖØÊÔ¡£
+  goto fail
+)
+echo       Found: %JAVA%
+
+echo [2/4] ×¼±¸ jar ...
+set "JAR=%ROOT%pulse-collector\target\pulse-collector.jar"
+if exist "%JAR%" goto jar_ok
+set "JAR=%ROOT%pulse-collector.jar"
+if exist "%JAR%" goto jar_ok
+if "%NO_BUILD%"=="1" goto no_jar
+if not exist "%ROOT%pom.xml" goto no_jar
+echo       jar È±Ê§£¬×Ô¶¯¹¹½¨ pulse-collector ...
+set "MVN="
+where mvn >nul 2>nul && set "MVN=mvn"
+if not defined MVN if exist "%USERPROFILE%\.workbuddy\tools\apache-maven-3.9.9\bin\mvn.cmd" set "MVN=%USERPROFILE%\.workbuddy\tools\apache-maven-3.9.9\bin\mvn.cmd"
+if not defined MVN (
+  echo [x] Î´ÕÒµ½ Maven£ºÏÈË«»÷ build.cmd£¬»ò°Ñ pulse-collector.jar ·Åµ½±¾Ä¿Â¼¡£
+  goto fail
+)
+call "%MVN%" -B -DskipTests -pl pulse-collector -am package
+if errorlevel 1 (
+  echo [x] ¹¹½¨Ê§°Ü£¬Çë¿´ÉÏÃæµÄ Maven Êä³ö¡£
+  goto fail
+)
+set "JAR=%ROOT%pulse-collector\target\pulse-collector.jar"
+if not exist "%JAR%" goto no_jar
+:jar_ok
+echo       Jar: %JAR%
+
+set "EXTRA="
+if not "%TOKEN%"=="" set "EXTRA=%EXTRA% --token "%TOKEN%""
+if not "%MYHOST%"=="" set "EXTRA=%EXTRA% --host-name "%MYHOST%""
+if not "%INTERVAL%"=="" set "EXTRA=%EXTRA% --interval %INTERVAL%"
+
+if /i "!MODE!"=="once" goto do_once
+
+echo [3/4] ¼ì²éÕï¶Ï¶Ë¿Ú %AGENT_PORT% ...
+if "%AGENT_PORT%"=="0" goto port_ok
+netstat -ano | findstr /c:":%AGENT_PORT% " | findstr /c:"LISTENING" >nul 2>nul
+if not errorlevel 1 (
+  echo [x] ¶Ë¿Ú %AGENT_PORT% ÒÑ±»Õ¼ÓÃ£ºÍ¬Ò»Ì¨»úÆ÷Ö»Ó¦ÅÜÒ»¸ö²É¼¯Æ÷¡£
+  echo     ÏÈ¹ØµôÔÚÅÜµÄÄÇ¸ö£¬»ò --agent-port 8779£¬»ò --agent-port 0 ¹ØµôÕï¶Ï¶Ëµã¡£
+  goto fail
+)
+:port_ok
+
+echo [4/4] Æô¶¯ pulse-collector ...
+
+echo       ÍÆËÍ:   %TARGET%
+if defined MYHOST (echo       Ö÷»úÃû: %MYHOST%) else (echo       Ö÷»úÃû: Ä¬ÈÏÈ¡¼ÆËã»úÃû %COMPUTERNAME%)
+if not "%AGENT_PORT%"=="0" echo       Õï¶Ï:   http://127.0.0.1:%AGENT_PORT%/snapshot
+if "%TOKEN%"=="" echo [warn] Ã»¸ø --token£ºWeb Ò»µ©¿ªÁË¿ÚÁî£¬/api/ingest »áÒ»Ö± 401£¬Ãæ°åÀï¿´²»µ½ÕâÌ¨»úÆ÷¡£
+echo       Ç°Ì¨ÔËÐÐ£¬Ctrl+C Í£Ö¹¡£
+echo.
+
+"%JAVA%" -jar "%JAR%" --push-to "!TARGET!" --agent-port %AGENT_PORT% --agent-host "%AGENT_HOST%"!EXTRA!
+set "RC=%ERRORLEVEL%"
+echo.
+echo [i] ²É¼¯Æ÷ÒÑÍË³ö£¬·µ»ØÂë %RC%¡£
+echo     ÍÆËÍÊ§°Ü»á³ÖÐøÖØÊÔ²¢´òÓ¡¡¸ÍÆËÍÊ§°Ü£º...¡¹£»401 ±íÊ¾ token Óë Web ²»Ò»ÖÂ¡£
+goto done
+
+:do_once
+echo [i] ²ÉÒ»´Î²¢´òÓ¡ JSON£¨²»ÍÆËÍ£©...
+"%JAVA%" -jar "%JAR%" --once!EXTRA!
+set "RC=%ERRORLEVEL%"
+goto done
+
+:done
+if "%DO_PAUSE%"=="1" pause
+endlocal & exit /b %RC%
+
+:no_jar
+echo [x] ÕÒ²»µ½ pulse-collector.jar£¬ÇÒµ±Ç°Ä¿Â¼²»ÊÇÔ´Âë²Ö¿â£¨Ã»ÓÐ pom.xml£©¡£
+echo     °Ñ jar ·Åµ½: %ROOT%pulse-collector.jar
+goto fail
+
+:usage
+echo Pulse ²É¼¯Æ÷£¨Windows£©
+echo.
+echo ÓÃ·¨: start-collector.cmd [once] [Ñ¡Ïî]
+echo.
+echo Ñ¡Ïî:
+echo   --push-to URL       Web ²ãµØÖ·£¬Ä¬ÈÏ http://127.0.0.1:8777£¨¿ç»ú±ØÌî£©
+echo   --token ¿ÚÁî        Óë Web µÄ PULSE_TOKEN Ò»ÖÂ£»²»Ò»ÖÂÊ± /api/ingest »á 401
+echo   --host-name Ãû×Ö    ÉÏ±¨¸øÃæ°åµÄÖ÷»úÃû£¬Ä¬ÈÏÈ¡¼ÆËã»úÃû£»¶à»ú²¿ÊðÒªÎ¨Ò»
+echo   --agent-port N      ±¾»úÕï¶Ï¶Ë¿Ú£¬Ä¬ÈÏ 8778£»0 ±íÊ¾¹Ø±Õ
+echo   --agent-host IP     Õï¶Ï¶Ëµã°ó¶¨µØÖ·£¬Ä¬ÈÏ 0.0.0.0£¨Web Òª»ØÁ¬ /detail£©
+echo   --interval Ãë       ³õÊ¼²ÉÑù¼ä¸ô£¬Ä¬ÈÏ 2£»ÍÆÄ£Ê½ÏÂ»á±» Web ÅäÖÃ¸²¸Ç
+echo   --no-build          È± jar Ê±²»×Ô¶¯¹¹½¨
+echo   --help              ÏÔÊ¾±¾°ïÖú
+echo.
+echo ×ÓÃüÁî:
+echo   once                ²ÉÒ»´Î²¢´òÓ¡ JSON£¬²»ÍÆËÍ£¨ÅÅ²é²É¼¯±¾Éí£©
+echo.
+echo »·¾³±äÁ¿: PULSE_PUSH_TO / PULSE_TOKEN / PULSE_HOST_NAME / PULSE_AGENT_PORT
+echo           PULSE_AGENT_HOST / PULSE_INTERVAL / PULSE_NO_PAUSE=1
+echo.
+echo Ê¾Àý:
+echo   start-collector.cmd --push-to http://10.0.0.5:8777 --token mypass --host-name web-01
+echo   start-collector.cmd once
+echo.
+if "%DO_PAUSE%"=="1" pause
+endlocal & exit /b 0
+
+:fail
+echo.
+if "%DO_PAUSE%"=="1" pause
+endlocal & exit /b 1
+
+rem ---------- ×Ó³ÌÐò: Ö»½ÓÊÜ 8 ¼°ÒÔÉÏ°æ±¾µÄ JDK ----------
+:tryJava
+set "CANDIDATE=%~1"
+if not defined CANDIDATE exit /b 1
+if not exist "%CANDIDATE%" exit /b 1
+set "VER="
+for /f "tokens=3" %%V in ('^""%CANDIDATE%" -version 2^>^&1 ^| findstr /i "version"^"') do set "VER=%%V"
+if not defined VER exit /b 1
+set "VER=%VER:"=%"
+set "MAJOR="
+set "MINOR="
+for /f "tokens=1,2 delims=." %%A in ("%VER%") do (
+  set "MAJOR=%%A"
+  set "MINOR=%%B"
+)
+if "!MAJOR!"=="1" set "MAJOR=!MINOR!"
+if not defined MAJOR exit /b 1
+if !MAJOR! LSS 8 exit /b 1
+set "JAVA=%CANDIDATE%"
+exit /b 0

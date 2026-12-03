@@ -1,5 +1,5 @@
 @echo off
-rem Pulse Web â€”â€” å•è¿›ç¨‹æ¨¡å¼ï¼ˆå†…ç½®é‡‡é›†å™¨ï¼‰ï¼ŒåŒå‡»å³å¯ç”¨
+rem Pulse Web ¡ª¡ª µ¥½ø³ÌÄ£Ê½£¨ÄÚÖÃ²É¼¯Æ÷£©£¬Ë«»÷¼´¿ÉÓÃ
 setlocal
 cd /d "%~dp0"
 
@@ -7,7 +7,7 @@ set "JAVA=java"
 if defined JAVA_HOME if exist "%JAVA_HOME%\bin\java.exe" set "JAVA=%JAVA_HOME%\bin\java.exe"
 
 if not exist "pulse-web\target\pulse-web.jar" (
-  echo [x] è¿˜æ²¡æ„å»ºï¼Œè¯·å…ˆåŒå‡» build.cmd
+  echo [x] »¹Ã»¹¹½¨£¬ÇëÏÈË«»÷ build.cmd
   pause
   exit /b 1
 )

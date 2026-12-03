@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,12 +32,16 @@ public final class Hub {
     /** 由采集器上报后补齐的完整快照（Java 8 无 record，用不可变类等价替代）。 */
     public static final class Ingested {
         private final Map<String, Object> snapshot;
+        /** 采集机自报的采样时间，只用于展示与历史横轴。 */
         private final double ts;
+        /** Web 收到这一帧的时间。跨机判断存活只能用它——两台机器的时钟未必同步。 */
+        private final double rx;
         private final String agentBase;
 
-        public Ingested(Map<String, Object> snapshot, double ts, String agentBase) {
+        public Ingested(Map<String, Object> snapshot, double ts, double rx, String agentBase) {
             this.snapshot = snapshot;
             this.ts = ts;
+            this.rx = rx;
             this.agentBase = agentBase;
         }
 
@@ -46,6 +51,10 @@ public final class Hub {
 
         public double ts() {
             return ts;
+        }
+
+        public double rx() {
+            return rx;
         }
 
         public String agentBase() {
@@ -66,6 +75,9 @@ public final class Hub {
 
     private volatile String activeHost;
     private volatile long version;
+
+    /** 超过这个时长没推送的主机从内存里剔除（24 小时），避免换过名字的旧条目永久挂在「离线」。 */
+    private static final double FORGET_AFTER_SECONDS = 24 * 3600;
 
     /** 内嵌模式下直接从采样引擎取进程明细；分离模式下退化为 HTTP 代理。 */
     public interface DetailProvider {
@@ -123,6 +135,28 @@ public final class Hub {
         return new AlertEngine.MuteResult(until, restored);
     }
 
+    /** 配置保存后立刻按新容量裁剪所有主机，并刷新缓存快照，不等下一帧采集数据。 */
+    public synchronized void refreshEventWindow() {
+        List<Map<String, Object>> refreshed = new ArrayList<>();
+        for (Map.Entry<String, Ingested> e : hosts.entrySet()) {
+            AlertEngine engine = engines.get(e.getKey());
+            if (engine == null) continue;
+            Ingested in = e.getValue();
+            Map<String, Object> snap = new LinkedHashMap<>(in.snapshot());
+            snap.put("events", engine.recentEvents(config.eventLimit()));
+            snap.put("event_limit", config.eventLimit());
+            hosts.put(e.getKey(), new Ingested(snap, in.ts(), in.rx(), in.agentBase()));
+            refreshed.add(snap);
+        }
+        if (refreshed.isEmpty()) return;
+        List<Map<String, Object>> hostList = hostsInfo();
+        for (Map<String, Object> snap : refreshed) {
+            snap.put("hosts", hostList);
+            sse.broadcast(Json.write(snap));
+        }
+        version++;
+    }
+
     public Map<String, Object> snapshot() {
         return snapshot(null);
     }
@@ -155,11 +189,20 @@ public final class Hub {
     /**
      * 主机清单：前端切换器用它渲染下拉。
      *
-     * <p>{@code online} 用「最近一次推送是否在 15 秒内」判断，采集间隔默认 2 秒，
-     * 偶发抖动不会误标离线。
+     * <p>存活判定有两条硬约束：
+     * <ul>
+     *   <li>用「Web 收到的时刻 {@code rx}」而不是采集机自报的 {@code ts}。内网机器常常
+     *       不做时间同步，用 ts 相减会把正在推数据的机器判成离线（或把死机判成在线）；</li>
+     *   <li>窗口随该机自报的采样间隔走（{@code 4 × interval}，下限 15s）。间隔调到 10s 时
+     *       固定 15s 只剩 5s 余量，慢采样一卡就抖成离线。</li>
+     * </ul>
+     *
+     * <p>{@code alerts_stale=true} 表示这台机器已离线，{@code alerts} 是它最后一次上报时
+     * 的告警数，前端要标「离线前」，不能当实时值用。
      */
     public List<Map<String, Object>> hostsInfo() {
         double now = System.currentTimeMillis() / 1000.0;
+        pruneHosts(now);
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map.Entry<String, Ingested> e : hosts.entrySet()) {
             Ingested in = e.getValue();
@@ -168,22 +211,63 @@ public final class Hub {
             Map<String, Object> system = M.asMap(snap.get("system"));
             List<Object> svcs = M.asList(snap.get("services"));
             List<Object> alerts = M.asList(snap.get("alerts"));
-            double age = Math.max(0, now - in.ts());
+            double age = Math.max(0, now - in.rx());
+            // 采集器自报的实际采样间隔（payload 顶层 interval），缺省用配置值
+            double iv = M.d(snap.get("interval"), config.interval());
+            double grace = Math.max(15, Math.min(120, iv * 4));
+            boolean online = age <= grace;
+            int alertCount = alerts == null ? 0 : alerts.size();
             out.add(M.of(
                     "name", e.getKey(),
                     "os", host == null ? "" : M.s(host.get("os"), ""),
                     "cores", host == null ? 0 : M.i(host.get("cores"), 0),
                     "source", M.s(snap.get("source"), ""),
                     "ts", in.ts(),
+                    "last_seen", Math.round(in.rx() * 10) / 10.0,
                     "age", Math.round(age * 10) / 10.0,
-                    "online", age <= 15,
+                    "grace", Math.round(grace * 10) / 10.0,
+                    "online", online,
                     "services", svcs == null ? 0 : svcs.size(),
-                    "alerts", alerts == null ? 0 : alerts.size(),
+                    "alerts", alertCount,
+                    "alerts_stale", !online && alertCount > 0,
                     "proc_count", system == null ? 0 : M.i(system.get("proc_count"), 0),
                     "active", e.getKey().equals(activeHost)));
         }
         out.sort(Comparator.comparing((Map<String, Object> h) -> M.s(h.get("name"), "")));
         return out;
+    }
+
+    /**
+     * 太久没上报的主机从内存里忘掉：采集器换过 --host-name、重装、临时试用默认主机名，
+     * 都会在 hosts 里留下一条永久「离线」的幽灵条目。只删内存，配置文件不动。
+     */
+    private void pruneHosts(double now) {
+        List<String> gone = new ArrayList<>();
+        for (Map.Entry<String, Ingested> e : hosts.entrySet()) {
+            if (now - e.getValue().rx() > FORGET_AFTER_SECONDS) {
+                gone.add(e.getKey());
+            }
+        }
+        if (gone.isEmpty()) {
+            return;
+        }
+        for (String name : gone) {
+            hosts.remove(name);
+            engines.remove(name);
+            String prefix = name + "|";
+            for (String k : new ArrayList<>(serviceHistory.keySet())) {
+                if (k.startsWith(prefix)) {
+                    serviceHistory.remove(k);
+                }
+            }
+            legacyHinted.remove(name);
+            if (name.equals(activeHost)) {
+                activeHost = null;
+            }
+        }
+        if (activeHost == null && !hosts.isEmpty()) {
+            activeHost = hosts.keySet().iterator().next();
+        }
     }
 
     /** 采集器推送入口。remoteAddress 用于回连采集器的诊断端点。 */
@@ -202,22 +286,26 @@ public final class Hub {
 
         AlertEngine engine = engineOf(hostName);
         List<Map<String, Object>> activeAlerts = engine.evaluate(system, services);
-        List<Map<String, Object>> events = engine.recentEvents(40);
+        List<Map<String, Object>> events = engine.recentEvents(config.eventLimit());
 
         Map<String, Object> full = new LinkedHashMap<>(raw);
         full.put("services", services);
         full.put("alerts", activeAlerts);
         full.put("events", events);
+        full.put("event_limit", config.eventLimit());
         full.put("thresholds", config.thresholds());
         full.put("watch", config.watch());
         full.put("groups", config.groups());
+        full.put("port_groups", config.portGroups());
         full.put("mute_until", config.muteUntil());
         full.put("mute_forever", config.muteForever());
 
         double ts = M.d(raw.get("ts"), System.currentTimeMillis() / 1000.0);
+        // 收到时刻单独记：采集机时钟可能和服务端差几十秒，判存活不能用 ts
+        double rx = System.currentTimeMillis() / 1000.0;
         recordHistory(hostName, ts, system, services);
 
-        hosts.put(hostName, new Ingested(full, ts, agentBase));
+        hosts.put(hostName, new Ingested(full, ts, rx, agentBase));
         activeHost = hostName;
         // 主机清单跟着每一帧下发：切机器的下拉不用额外轮询，离线状态也能实时变
         full.put("hosts", hostsInfo());
@@ -232,10 +320,17 @@ public final class Hub {
         for (Map<String, Object> w : config.watch()) {
             rules.add(new WatchRule(w));
         }
+        // 归组规则：端口分组在前（显式点名，比正则确定），业务线正则兜底
         List<GroupRule> groups = new ArrayList<>();
+        for (Map<String, Object> g : config.portGroups()) {
+            GroupRule r = GroupRule.byPorts(g);
+            if (r != null) {
+                groups.add(r);
+            }
+        }
         for (Map<String, Object> g : config.groups()) {
-            GroupRule r = new GroupRule(g);
-            if (r.match != null) {
+            GroupRule r = GroupRule.byRegex(g);
+            if (r != null) {
                 groups.add(r);
             }
         }
@@ -259,6 +354,39 @@ public final class Hub {
             s.put("cpu_mode", Config.mode(w.containsKey("cpu_mode") ? w.get("cpu_mode") : defCpuMode));
             s.put("mem_mode", Config.mode(w.containsKey("mem_mode") ? w.get("mem_mode") : defMemMode));
             s.put("expected_instances", M.i(w.get("expected_instances"), 0));
+            s.put("expected_ports", M.i(w.get("expected_ports"), 0));
+            // 监控端口白名单：不能直接叫 ports —— 那是服务真实的监听端口列表，会被覆盖
+            List<Object> watchPorts = M.asList(w.get("ports"));
+            s.put("watch_ports", watchPorts == null
+                    ? new ArrayList<Object>() : new ArrayList<Object>(watchPorts));
+            // 实例级覆盖：只认稳定身份（port:xxxx），阈值链 instance > service > group > global
+            Map<String, Object> instOv = M.asMap(w.get("instances"));
+            Map<String, Object> svcTh = M.asMap(s.get("thresholds"));
+            List<Object> instances = M.asList(s.get("instances"));
+            if (instances != null) {
+                for (Object o : instances) {
+                    Map<String, Object> inst = M.asMap(o);
+                    if (inst == null) {
+                        continue;
+                    }
+                    String iid = M.s(inst.get("id"), "");
+                    Map<String, Object> ov = instOv == null ? null : M.asMap(instOv.get(iid));
+                    // 每一项单独标记「是否显式配过」：没配的那一项阈值会退回服务级/全局，
+                    // 但那时不该按实例判 —— 服务级那条已经覆盖了，再报一条只是噪音
+                    boolean cpuOwn = ov != null && ov.containsKey("cpu");
+                    boolean memOwn = ov != null && ov.containsKey("mem_mb");
+                    boolean blOwn = ov != null && ov.containsKey("backlog");
+                    inst.put("watched", M.b(s.get("watched"), false));
+                    inst.put("own", cpuOwn || memOwn || blOwn);
+                    inst.put("cpu_own", cpuOwn);
+                    inst.put("mem_own", memOwn);
+                    inst.put("backlog_own", blOwn);
+                    inst.put("thresholds", M.of(
+                            "cpu", cpuOwn ? M.d(ov.get("cpu"), 0) : M.d(svcTh.get("cpu"), 0),
+                            "mem_mb", memOwn ? M.d(ov.get("mem_mb"), 0) : M.d(svcTh.get("mem_mb"), 0),
+                            "backlog", blOwn ? M.d(ov.get("backlog"), 0) : M.d(th.get("port_backlog"), 0)));
+                }
+            }
             // 业务线归属在服务端算：前端不用重复实现一遍正则，多端展示也一致
             s.put("group", groupOf(groups, s));
         }
@@ -333,32 +461,82 @@ public final class Hub {
         return null;
     }
 
-    /** 业务线：按配置顺序取第一个命中的正则，都不命中就是空（前端归到「未分组」）。 */
+    /**
+     * 归组规则：要么是正则（业务线），要么是端口白名单（端口分组），也可能两者都有。
+     *
+     * <p>{@code match} 允许为 null —— 端口分组没有正则，{@link #hit} 里必须判空。
+     */
     private static final class GroupRule {
         private final String name;
         private final Pattern match;
+        private final Set<Integer> ports;
 
-        GroupRule(Map<String, Object> entry) {
-            this.name = M.s(entry.get("name"), "");
+        private GroupRule(String name, Pattern match, Set<Integer> ports) {
+            this.name = name;
+            this.match = match;
+            this.ports = ports;
+        }
+
+        /** 业务线：正则编译失败 / 为空时返回 null（这条规则本来就不会生效） */
+        static GroupRule byRegex(Map<String, Object> entry) {
             String re = M.s(entry.get("match"), "").trim();
-            Pattern p = null;
-            if (!re.isEmpty()) {
-                try {
-                    p = Pattern.compile(re);
-                } catch (RuntimeException e) {
-                    p = null;
+            if (re.isEmpty()) {
+                return null;
+            }
+            Pattern p;
+            try {
+                p = Pattern.compile(re);
+            } catch (RuntimeException e) {
+                return null;
+            }
+            return new GroupRule(M.s(entry.get("name"), ""), p, Collections.<Integer>emptySet());
+        }
+
+        /** 端口分组：端口清洗后为空则返回 null */
+        static GroupRule byPorts(Map<String, Object> entry) {
+            Set<Integer> set = new HashSet<>();
+            List<Object> raw = M.asList(entry.get("ports"));
+            if (raw != null) {
+                for (Object o : raw) {
+                    int p = (int) M.l(o, 0);
+                    if (p > 0 && p < 65536) {
+                        set.add(p);
+                    }
                 }
             }
-            this.match = p;
+            if (set.isEmpty()) {
+                return null;
+            }
+            return new GroupRule(M.s(entry.get("name"), ""), null, set);
+        }
+
+        boolean hit(Map<String, Object> s) {
+            if (match != null
+                    && (match.matcher(M.s(s.get("key"), "")).find()
+                    || match.matcher(M.s(s.get("artifact"), "")).find()
+                    || match.matcher(M.s(s.get("cmd"), "")).find()
+                    || match.matcher(M.s(s.get("name"), "")).find())) {
+                return true;
+            }
+            if (ports.isEmpty()) {
+                return false;
+            }
+            // 服务级端口并集：共享端口、多实例都在里面；没有监听端口的服务不会被命中
+            List<Object> svcPorts = M.asList(s.get("ports"));
+            if (svcPorts != null) {
+                for (Object o : svcPorts) {
+                    if (ports.contains((int) M.l(o, 0))) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
     }
 
     private static String groupOf(List<GroupRule> groups, Map<String, Object> s) {
         for (GroupRule g : groups) {
-            if (g.match.matcher(M.s(s.get("key"), "")).find()
-                    || g.match.matcher(M.s(s.get("artifact"), "")).find()
-                    || g.match.matcher(M.s(s.get("cmd"), "")).find()
-                    || g.match.matcher(M.s(s.get("name"), "")).find()) {
+            if (g.hit(s)) {
                 return g.name;
             }
         }

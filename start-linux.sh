@@ -5,6 +5,7 @@
 #   start.sh        —— 前台单进程（Web 内嵌采集器），Ctrl+C 退出，适合快速体验
 #   start-linux.sh  —— 本脚本，一键把 Web + Collector 两层都拉起来并后台运行，
 #                      提供 start/stop/restart/status 管理，适合单机 Linux 长期驻留
+#   start-collector.sh —— 只跑采集器（Web 在别的机器上时用这个），参数更少
 #
 # 无需 root、无需 systemd，PID 与日志落在 .run/ 目录。
 #

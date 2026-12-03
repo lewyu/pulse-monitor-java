@@ -60,6 +60,8 @@
   const state = {
     snap: null,
     cfg: null,
+    // 设置面板里实例候选的刷新时间（面板常开，快照在变）
+    candAt: 0,
     // 多主机：host 是当前查看的机器，空表示「跟随最近推送的那台」（单机部署即恒为此态）
     host: store.get('host', ''),
     hosts: [],
@@ -77,7 +79,16 @@
     collapsed: new Set(store.get('collapsedGroups', [])),
     groupRows: new Map(),
     alertSig: '',
-    eventsKey: '',
+    // 告警记录：级别筛选 / 搜索 / 合并重复（持久化），展开集合与渲染签名只在内存里
+    ev: {
+      lvl: store.get('evLvl', 'all'),
+      q: '',
+      merge: store.get('evMerge', true),
+      sig: '',
+      top: 0,
+      open: new Set(),
+      map: new Map(),
+    },
     // 每个主机的告警事件游标（事件 id 在每台机器上各自从 1 开始）
     seen: {},
     hist: { cpu: [], mem: [], net: [] },
@@ -102,6 +113,37 @@
     const k = key || '';
     return host && k.startsWith(`${host}|`) ? k.slice(host.length + 1) : k;
   };
+
+  // svc:<服务key>@<instId>:<字段> —— 实例级告警。
+  // 实例身份一定是 "port:<端口>"，所以直接找 '@port:' 切分，
+  // 比找 '@' 稳（jar 路径里偶尔会有 @，比如 app@2.0.jar）
+  function parseInstAlert(key) {
+    const k = key || '';
+    if (!k.startsWith('svc:')) return null;
+    const at = k.indexOf('@port:');
+    if (at < 5) return null;
+    const rest = k.slice(at + 1);
+    const colon = rest.lastIndexOf(':');
+    if (colon <= 0) return null;
+    const field = rest.slice(colon + 1);
+    if (field !== 'cpu' && field !== 'mem_mb' && field !== 'backlog') return null;
+    return { id: k.slice(4, at), instId: rest.slice(0, colon), field };
+  }
+
+  /** 当前快照里所有实例级告警：Map<服务key, Map<instId, Set<字段>>> */
+  function instAlertMap(snap) {
+    const out = new Map();
+    ((snap && snap.alerts) || []).forEach((a) => {
+      const p = parseInstAlert(localAlertKey(snap, a.key));
+      if (!p) return;
+      let byInst = out.get(p.id);
+      if (!byInst) { byInst = new Map(); out.set(p.id, byInst); }
+      let fields = byInst.get(p.instId);
+      if (!fields) { fields = new Set(); byInst.set(p.instId, fields); }
+      fields.add(p.field);
+    });
+    return out;
+  }
 
   async function api(path, opts = {}) {
     const res = await fetch(apiUrl(path), {
@@ -337,11 +379,21 @@
       return;
     }
     snap.alerts.forEach((a) => {
-      const isMem = a.key.includes(':mem');
-      const val = isMem ? `${Math.round(a.value)} MB` : `${a.value}%`;
-      const thr = isMem ? `${Math.round(a.threshold)} MB` : `${a.threshold}%`;
+      const k = a.key || '';
+      // 单位跟着告警类型走：以前只区分 mem，端口积压（连接数）会被显示成 500%
+      const isMem = k.includes(':mem');
+      const isBl = k.includes(':backlog');
+      const isGone = k.includes(':gone');
+      const isCnt = k.endsWith(':count') || k.endsWith(':portcount');
+      const fmt = (v) => {
+        const n = Math.round(v);
+        if (isMem) return `${n} MB`;
+        if (isBl || isCnt) return `${n} 个`;
+        if (isGone) return `${n}s`;
+        return `${n}%`;
+      };
       chips.push(`<span class="chip ${a.level} ${muted ? 'muted' : ''}" title="${esc(a.message)}">
-        <b>${esc(a.title)}</b> ${esc(val)} / ${esc(thr)}</span>`);
+        <b>${esc(a.title)}</b> ${esc(fmt(a.value))} / ${esc(fmt(a.threshold))}</span>`);
     });
     bar.innerHTML = chips.join('');
   }
@@ -390,7 +442,7 @@
     return ref;
   }
 
-  function updateRow(ref, s, maxMem, alertKeys) {
+  function updateRow(ref, s, maxMem, alertKeys, portGoneIds, instAlert, pgIdx) {
     const c = ref.cache;
 
     const label = svcLabel(s);
@@ -441,11 +493,27 @@
     const memCls = levelOf(mem, s.thresholds && s.thresholds.mem_mb);
     if (c.memCls !== memCls) { ref.memBar.className = memCls; c.memCls = memCls; }
 
-    const portKey = `${s.ports.slice(0, 3).join(',')}|${s.ports.length}`;
+    // 端口标签带上 backlog：数值来自服务行的 port_stats，不额外请求
+    const blMap = {};
+    (s.port_stats || []).forEach((st) => { blMap[st.port] = st.backlog || 0; });
+    // 被「监控端口」选中、或属于某个「端口分组」的端口要突出显示，
+    // 并且优先占据前三个位置 —— 否则端口多的时候高亮会被 +N 折叠掉
+    const watchPorts = new Set((s.watch_ports || []).map(Number));
+    const flagOf = (p) => (watchPorts.has(Number(p)) ? 2 : 0)
+      + (pgIdx && pgIdx.has(Number(p)) ? 1 : 0);
+    const shownPorts = s.ports
+      .map((p, i) => ({ p, i, f: flagOf(p) }))
+      .sort((a, b) => (b.f - a.f) || (a.i - b.i))
+      .slice(0, 3)
+      .map((o) => o.p);
+    const flags = shownPorts.map((p) => (watchPorts.has(Number(p)) ? 'w' : '')
+      + (pgIdx && pgIdx.has(Number(p)) ? 'g' : '')).join('.');
+    const portKey = `${shownPorts.join(',')}|${s.ports.length}`
+      + `|${shownPorts.map((p) => blMap[p] || 0).join(',')}|${flags}`;
     if (c.portKey !== portKey) {
       c.portKey = portKey;
       ref.tags.innerHTML = s.ports.length
-        ? s.ports.slice(0, 3).map((x) => `<span class="tag">${x}</span>`).join('')
+        ? shownPorts.map((x) => tablePortHtml(x, watchPorts, pgIdx, blMap)).join('')
           + (s.ports.length > 3 ? `<span class="tag">+${s.ports.length - 3}</span>` : '')
         : '<span class="dim">—</span>';
     }
@@ -469,7 +537,10 @@
 
     const id = svcKey(s);
     const alerting = alertKeys.has(`svc:${id}:cpu`) || alertKeys.has(`svc:${id}:mem`)
-      || alertKeys.has(`svc:${id}:count`);
+      || alertKeys.has(`svc:${id}:count`) || alertKeys.has(`svc:${id}:backlog`)
+      || alertKeys.has(`svc:${id}:portcount`)
+      || portGoneIds.has(id)
+      || (instAlert && instAlert.has(id));
     if (c.alerting !== alerting) { ref.tr.classList.toggle('alerting', alerting); c.alerting = alerting; }
   }
 
@@ -492,23 +563,73 @@
     ref.instBusy = true;
     ref.instAt = Date.now();
     try {
-      const detail = await api(withHost(`/api/service?key=${encodeURIComponent(key)}`));
-      const rows = (detail.processes || []).slice().sort((a, b) => (b.cpu || 0) - (a.cpu || 0));
+      // 快照里已经带了实例（按端口聚合）：直接用，不必每 1.8 秒回连采集器的 /detail。
+      // 只有快照没有实例（无端口服务 / 老采集器）时才回落到 /api/service。
+      const svc = state.snap && (state.snap.services || []).find((x) => svcKey(x) === key);
+      const snapInst = svc && Array.isArray(svc.instances) ? svc.instances : null;
+      let rows;
+      let fromSnap = false;
+      if (snapInst && snapInst.length) {
+        fromSnap = true;
+        rows = snapInst.map((i) => ({
+          id: i.id, pid: (i.pids || []).join(','), cpu: i.cpu, mem_mb: i.mem_mb,
+          threads: i.threads, ports: i.ports || [], backlog: i.backlog || 0,
+          shared: !!i.shared, thr: i.thresholds || null,
+          own: !!i.own, backlogOwn: !!i.backlog_own,
+          started: svc.oldest_start, cmd: '',
+        }));
+      } else {
+        const detail = await api(withHost(`/api/service?key=${encodeURIComponent(key)}`));
+        rows = detail.processes || [];
+      }
       if (!ref.instTr) return; // 拉取途中被收起了
-      const body = rows.length ? rows.map((p) => `
-        <tr>
-          <td class="mono">${p.pid}</td>
-          <td>${(p.cpu || 0).toFixed(1)}%</td>
-          <td>${fmtMem(p.mem_mb || 0)}</td>
+      rows = rows.slice().sort((a, b) => (b.cpu || 0) - (a.cpu || 0));
+      // 实例级告警：只标注命中的那一格，别整行红（一行红说不清是 CPU 还是积压）
+      const instA = instAlertMap(state.snap).get(key) || new Map();
+      // 端口高亮口径和服务行一致：监控端口（该服务自己的白名单）+ 全局端口分组
+      const instWatch = new Set(((svc && svc.watch_ports) || []).map(Number));
+      const instPg = portGroupIndex(state.snap);
+      const body = rows.length ? rows.map((p) => {
+        const fields = instA.get(p.id) || new Set();
+        const bl = p.backlog || 0;
+        const blTh = p.thr && p.thr.backlog ? p.thr.backlog : 0;
+        // 有实例级积压告警时以引擎为准；没有就按生效阈值预判（和服务级积压同口径）
+        const blWarn = fields.has('backlog') || (blTh > 0 && bl > blTh);
+        const blCls = blWarn ? ' class="warn"' : '';
+        const cpuCls = fields.has('cpu') ? ' class="warn"' : '';
+        const memCls = fields.has('mem_mb') ? ' class="warn"' : '';
+        const portTxt = (p.ports || []).length
+          ? p.ports.map((x) => tablePortHtml(x, instWatch, instPg, null)).join(' ')
+          : '<span class="dim">—</span>';
+        const watchTxt = p.own
+          ? '<span class="dim tag-own" title="已配置实例级阈值：设置 → 监控名单 → 该服务">已监控</span>'
+          : '';
+        return `
+        <tr${fields.size ? ' class="alerting"' : ''}>
+          <td>${portTxt}${p.shared ? ' <span class="dim" title="多个进程共享同一端口，本行 CPU/内存为合计">共享</span>' : ''}${watchTxt}</td>
+          <td${cpuCls}>${(p.cpu || 0).toFixed(1)}%</td>
+          <td${memCls}>${fmtMem(p.mem_mb || 0)}</td>
           <td>${p.threads}</td>
-          <td>${(p.ports || []).length ? p.ports.map((x) => `<span class="tag">${x}</span>`).join(' ') : '<span class="dim">—</span>'}</td>
-          <td class="dim">${fmtStart(p.started)}</td>
-          <td class="dim ell" title="${esc(p.cmd || '')}">${esc(p.cmd || '—')}</td>
-        </tr>`).join('') : '<tr><td colspan="7" class="dim">没有实例明细</td></tr>';
+          <td class="mono dim">${esc(String(p.pid || '—'))}</td>
+          <td${blCls}>${bl || '<span class="dim">0</span>'}</td>
+          <td class="dim">${p.started ? fmtStart(p.started) : '—'}</td>
+          <td class="dim ell" title="${esc(p.cmd || '')}">${p.cmd ? esc(p.cmd) : '—'}</td>
+        </tr>`;
+      }).join('') : '<tr><td colspan="8" class="dim">没有实例明细</td></tr>';
+      const instTotal = svc && svc.inst_count ? svc.inst_count : rows.length;
+      const procTotal = svc && svc.count ? svc.count : rows.length;
+      // 「实例」是进程数，「端口实例」才是有稳定身份的实例：无端口的 worker / 渲染进程
+      // 只算进程，不进端口身份体系，两个数字必须分开说清楚
+      const head = instTotal === procTotal
+        ? `${instTotal} 个实例`
+        : `${instTotal} 个端口实例 · 共 ${procTotal} 个进程`;
+      const more = fromSnap && instTotal > rows.length
+        ? ` · 仅显示 CPU 前 ${rows.length} 个` : '';
+      const src = fromSnap ? '' : ' · 来自采集器明细';
       ref.instTr.firstElementChild.innerHTML = `
-        <div class="inst-head">实例明细 <span class="dim">${rows.length} 个进程 · 按 CPU 倒序</span></div>
+        <div class="inst-head">实例明细 <span class="dim">${head} · 按 CPU 倒序${more}${src}</span></div>
         <table class="inst-table">
-          <thead><tr><th>PID</th><th>CPU</th><th>内存</th><th>线程</th><th>端口</th><th>启动时间</th><th>启动命令</th></tr></thead>
+          <thead><tr><th>端口</th><th>CPU</th><th>内存</th><th>线程</th><th>PID</th><th>Backlog</th><th>启动时间</th><th>启动命令</th></tr></thead>
           <tbody>${body}</tbody>
         </table>`;
     } catch (err) {
@@ -563,6 +684,63 @@
     return list;
   }
 
+  /**
+   * 折叠视图能用的组名：端口分组在前、业务线在后，与服务端 groupOf() 的优先级一致；
+   * 同名只留一个（两边同名在视图里本来就是同一组）。
+   */
+  function groupNameList(snap) {
+    const out = [];
+    const push = (g) => {
+      const n = g && g.name;
+      if (n && !out.includes(n)) out.push(n);
+    };
+    ((snap && snap.port_groups) || []).forEach(push);
+    ((snap && snap.groups) || []).forEach(push);
+    return out;
+  }
+
+  /** 折叠开关是否可用：看 groups 或 port_groups 任一有配置，缺一个就置灰会让另一侧白配 */
+  function hasAnyGroup(snap) {
+    return groupNameList(snap).length > 0;
+  }
+
+  /** 端口分组索引：port → 第一个包含它的分组名（服务端同样按配置顺序、第一条生效） */
+  function portGroupIndex(snap) {
+    const idx = new Map();
+    ((snap && snap.port_groups) || []).forEach((g) => {
+      (g.ports || []).forEach((p) => {
+        const n = Number(p);
+        if (n > 0 && !idx.has(n)) idx.set(n, g.name || '端口分组');
+      });
+    });
+    return idx;
+  }
+
+  /**
+   * 端口标签：实心 = 已纳入「监控端口」，虚线圈 = 属于某个「端口分组」。
+   * 传了 blMap 就把 backlog 挂成小字（服务行用；实例行有单独一列，不传）。
+   */
+  function tablePortHtml(port, watchSet, pgIdx, blMap) {
+    const n = Number(port);
+    const b = blMap ? (blMap[port] || 0) : 0;
+    const cls = ['tag'];
+    const tips = [];
+    if (watchSet && watchSet.has(n)) {
+      cls.push('pv-watch');
+      tips.push('已纳入监控端口');
+    }
+    const g = pgIdx && pgIdx.get(n);
+    if (g) {
+      cls.push('pv-group');
+      tips.push('端口分组：' + g);
+    }
+    if (b) {
+      tips.push('backlog ' + b + '：已完成握手但还没被 accept');
+    }
+    return `<span class="${cls.join(' ')}"${tips.length ? ` title="${esc(tips.join('；'))}"` : ''}>`
+      + `${port}${b ? `<i class="bl">${b}</i>` : ''}</span>`;
+  }
+
   function updateTable(snap) {
     const tbody = $('svcBody');
     const placeholder = tbody.querySelector('.placeholder');
@@ -572,22 +750,33 @@
     const maxMem = Math.max(1, ...list.map((s) => memVal(s)));
     // 告警 key 里带主机前缀，行染色用去掉前缀后的 key 比较
     const alertKeys = new Set(snap.alerts.map((a) => localAlertKey(snap, a.key)));
+    // svc:<id>:port:<port>:gone → 该服务本轮有端口消失告警
+    const portGoneIds = new Set();
+    alertKeys.forEach((k) => {
+      const i = k.indexOf(':port:');
+      if (i > 0) portGoneIds.add(k.slice(4, i));
+    });
+    // 实例级告警（@port:xxxx:字段）→ 服务行要跟着红，实例子表要红到具体单元格
+    const instAlert = instAlertMap(snap);
 
-    // 没配业务线时把开关置灰，而不是让它点了没反应
-    const hasGroups = (snap.groups || []).length > 0;
+    // 没配任何分组时把开关置灰，而不是让它点了没反应
+    const allGroups = groupNameList(snap);
+    const hasGroups = allGroups.length > 0;
     const gt = $('groupToggle');
     const gtState = hasGroups ? '1' : '0';
     if (gt.dataset.ready !== gtState) {
       gt.dataset.ready = gtState;
       gt.disabled = !hasGroups;
-      gt.title = hasGroups ? '按 config.json 的 groups 折叠业务线' : '未配置业务线（config.json 的 groups）';
+      gt.title = hasGroups ? '按 config.json 的 groups / port_groups 折叠分组'
+        : '未配置分组（config.json 的 groups 或 port_groups）';
     }
 
+    const pgIdx = portGroupIndex(snap);
     list.forEach((s) => {
       const id = svcKey(s);
       keep.add(id);
       const ref = ensureRow(id);
-      updateRow(ref, s, maxMem, alertKeys);
+      updateRow(ref, s, maxMem, alertKeys, portGoneIds, instAlert, pgIdx);
       // 展开着的实例子表跟着父行刷新（节流 1.8s；被折叠隐藏的行不用拉）
       if (ref.instTr && ref.tr.isConnected && !ref.instBusy && Date.now() - ref.instAt > 1800) {
         loadInstances(ref, id);
@@ -612,7 +801,7 @@
       state.emptyRow.remove();
     }
 
-    const grouping = state.groupOn && (snap.groups || []).length > 0;
+    const grouping = state.groupOn && hasGroups;
     let buckets = null;
     let groupNames = [];
     if (grouping) {
@@ -622,8 +811,8 @@
         if (!buckets.has(g)) buckets.set(g, []);
         buckets.get(g).push(s);
       });
-      // 配置里的顺序优先，未分组永远排最后
-      groupNames = (snap.groups || []).map((g) => g.name).filter((n) => buckets.has(n));
+      // 配置里的顺序优先（端口分组在前），未分组永远排最后
+      groupNames = allGroups.filter((n) => buckets.has(n));
       if (buckets.has(UNGROUPED)) groupNames.push(UNGROUPED);
       // 组头每帧更新文本（只有顺序变化时才重建 DOM）
       groupNames.forEach((n) => updateGroupRow(ensureGroupRow(n), n, buckets.get(n), state.collapsed.has(n)));
@@ -737,6 +926,22 @@
   // ---------------------------------------------------------------- 主机切换
   // 一台 Web 接多台采集器时，SSE 每一帧只属于一台机器：非当前主机的帧只用来
   // 刷新下拉里的「在线/离线/告警数」，不进主视图，避免画面来回跳。
+  //
+  // 下拉里的一行：离线必须带上「多久没数据」，告警数标「离线前」——那是该机最后
+  // 一次上报时的值，不是实时值（服务端用接收时间判存活，见 Hub.hostsInfo）。
+  function hostLabel(h) {
+    const flags = [];
+    if (h.online === false) {
+      flags.push('离线');
+      const age = Number(h.age) || 0;
+      if (age >= 60) flags.push(`${Math.round(age / 60)} 分钟无数据`);
+      else if (age >= 5) flags.push(`${Math.round(age)} 秒无数据`);
+    }
+    const n = h.alerts || 0;
+    if (n) flags.push(h.alerts_stale ? `${n} 告警·离线前` : `${n} 告警`);
+    return `${esc(h.name)}${flags.length ? `（${flags.join(' · ')}）` : ''}`;
+  }
+
   function renderHosts(list, current) {
     if (!Array.isArray(list) || !list.length) return;
     state.hosts = list;
@@ -744,32 +949,25 @@
     if (!names.length) return;
 
     // 上次选的主机可能已经下线/改名：退回这一帧的主机，再退回列表第一个
+    let needRefresh = false;
     if (!state.host || !names.includes(state.host)) {
       const pick = names.includes(current) ? current : names[0];
       if (pick && pick !== state.host) {
         state.host = pick;
         store.set('host', pick);
-        if (pick !== current) {
-          // 这一帧不是选中机器的数据，重新拉一次
-          scheduleRefresh();
-          seedHistory();
-          return;
-        }
+        // 这一帧不是选中机器的数据，下拉先画对，再去重新拉视图
+        needRefresh = pick !== current;
       }
     }
 
     const sel = $('hostSel');
-    const sig = names.join('|') + '#' + state.host + '#'
-      + list.map((h) => (h.online === false ? '0' : '1') + (h.alerts || 0)).join(',');
+    const labels = list.map((h) => hostLabel(h));
+    const sig = labels.join('|') + '#' + state.host;
     if (sel.dataset.sig !== sig) {
       sel.dataset.sig = sig;
-      sel.innerHTML = list.map((h) => {
-        const flags = [];
-        if (h.online === false) flags.push('离线');
-        if (h.alerts) flags.push(`${h.alerts} 告警`);
-        return `<option value="${esc(h.name)}"${h.name === state.host ? ' selected' : ''}>`
-          + `${esc(h.name)}${flags.length ? `（${flags.join(' · ')}）` : ''}</option>`;
-      }).join('');
+      sel.innerHTML = list.map((h, i) =>
+        `<option value="${esc(h.name)}"${h.name === state.host ? ' selected' : ''}>${labels[i]}</option>`
+      ).join('');
     }
     const wrap = $('hostPickWrap');
     wrap.classList.toggle('hide', names.length <= 1);
@@ -777,12 +975,27 @@
     wrap.classList.toggle('offline', !!me && me.online === false);
     wrap.title = me
       ? `${me.name} · ${me.online === false ? '已离线' : '在线'} · ${me.services || 0} 个服务`
-        + `${me.age ? ` · ${Math.round(me.age)} 秒前更新` : ''}`
+        + `${me.age >= 2 ? ` · ${Math.round(me.age)} 秒前收到数据` : ''}`
+        + `${me.alerts_stale ? ` · ${me.alerts} 条离线前告警` : ''}`
       : '切换要查看的机器';
 
     // 标题上的告警数是「所有主机合计」，切到别的机器也不会把别的机器的告警漏掉
     const total = list.reduce((n, h) => n + (h.alerts || 0), 0);
     document.title = `${total ? `(${total}) ` : ''}Pulse · 服务监控`;
+
+    if (needRefresh) {
+      scheduleRefresh();
+      seedHistory();
+    }
+  }
+
+  // 没有 SSE 帧时（采集器全停、或标签页被挂起后恢复）下拉自己也会老：
+  // 否则最后一帧永远停在「在线」，看起来像机器还活着。
+  async function refreshHosts() {
+    try {
+      const hl = await api('/api/hosts');
+      renderHosts(hl.hosts, hl.active);
+    } catch (_) { /* 采集器可能还没出第一份数据 */ }
   }
 
   function clearTable(text) {
@@ -808,7 +1021,10 @@
     store.set('host', name);
     state.snap = null;
     state.alertSig = '';
-    state.eventsKey = '';
+    // 事件 id、告警状态都是按主机独立编号的，切机器后必须重置，否则会用上一台的游标
+    state.ev.sig = '';
+    state.ev.top = 0;
+    state.ev.open.clear();
     state.hist = { cpu: [], mem: [], net: [] };
     closeModal($('detailModal'));
     clearTable(`正在切换到 ${name}…`);
@@ -819,23 +1035,276 @@
   }
 
   // ---------------------------------------------------------------- 告警记录
-  function renderEvents(snap) {
-    const events = snap.events || [];
-    const key = events.length ? `${events[events.length - 1].id}:${events.length}` : '0';
-    setText($('eventCount'), String(events.length));
-    if (key === state.eventsKey) return;
-    state.eventsKey = key;
+  // 三件事：级别筛选（带各档计数）、关键词搜索、相邻重复合并。
+  // 同一服务持续超标时会按 cooldown 反复推送，40 条的窗口很快被同一条占满；
+  // 默认把「同 key 连续」的记录并成一行，标 ×N 与时间范围，展开看单条明细。
+  const EV_LABEL = { critical: '严重', warn: '警告', info: '提示', ok: '恢复' };
+  const EV_FILTER = { critical: 'critical', warn: 'warn', info: 'info', ok: 'info' };
+
+  /** 告警 key → 服务 key（svc:systemd:nginx.service:cpu → systemd:nginx.service）。取不到返回空。 */
+  function evSvcKey(key) {
+    let k = String(key || '');
+    const bar = k.indexOf('|');            // 多主机时 key 前缀是 <host>|
+    if (bar >= 0) k = k.slice(bar + 1);
+    if (k.startsWith('life:')) return k.slice(5);
+    if (!k.startsWith('svc:')) return '';
+    return k.slice(4)
+      .replace(/@port:\d+:(?:cpu|mem|backlog)$/, '')
+      .replace(/:port:\d+:gone$/, '')
+      .replace(/:(?:cpu|mem|backlog|count|portcount)$/, '');
+  }
+
+  /** 标题 + 正文：message 一般以「标题：」开头，去掉重复的那一段，只留数值描述 */
+  function evBody(e) {
+    const title = e.title || '';
+    let msg = e.message || '';
+    if (title && msg.startsWith(title)) {
+      msg = msg.slice(title.length).replace(/^[：:]\s*/, '');
+    }
+    return { title: title || msg, msg };
+  }
+
+  function evClock(ts) {
+    const d = new Date((ts || 0) * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function evDay(ts) {
+    const d = new Date((ts || 0) * 1000);
+    const today = new Date();
+    const start = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const diff = Math.round((start(today) - start(d)) / 86400000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return {
+      key: `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`,
+      label: diff === 0 ? '今天' : diff === 1 ? '昨天'
+        : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
+    };
+  }
+
+  function evVisible(events) {
+    const q = state.ev.q.trim().toLowerCase();
+    return events.filter((e) => {
+      if (state.ev.lvl !== 'all' && (EV_FILTER[e.level] || 'info') !== state.ev.lvl) return false;
+      if (!q) return true;
+      return `${e.title || ''} ${e.message || ''} ${e.key || ''}`.toLowerCase().includes(q);
+    });
+  }
+
+  /**
+   * 把事件折成「一次故障一行」。
+   *
+   * <p>不能只合并相邻同 key：5 个服务同时告警时，同一条的重复推送中间隔着别人的记录，
+   * 相邻判断会一条都并不掉。这里按 key 记忆上一次出现，10 分钟内继续上报就并进同一行；
+   * 恢复（ok）单独成行并把这次故障「收口」，否则合并后的行会变成绿色的「已恢复」，
+   * 把期间的真实告警盖掉。
+   */
+  const EV_MERGE_GAP = 10 * 60;
+
+  function evRuns(list) {
+    const open = new Map();
+    const runs = [];
+    list.forEach((e) => {
+      const cls = e.level === 'ok' ? 'ok' : 'alert';
+      const k = `${e.key}|${cls}`;
+      const last = open.get(k);
+      if (state.ev.merge && last && (e.ts - last.last.ts) <= EV_MERGE_GAP) {
+        last.items.push(e);
+        last.last = e;
+        if (e.level === 'critical') last.level = 'critical';  // 期间升级过就按最高级显示
+        return;
+      }
+      const run = { gid: `${e.key}#${e.id}`, key: e.key, level: e.level, first: e, last: e, items: [e] };
+      runs.push(run);
+      open.set(k, run);
+    });
+    // 按「最近一次发生」倒序：正在持续的故障永远在最上面
+    return runs.sort((a, b) => (b.last.ts || 0) - (a.last.ts || 0));
+  }
+
+  function evDetailHtml(run) {
+    const n = run.items.length;
+    const e = run.last;
+    const svc = evSvcKey(run.key);
+    const hasSvc = !!(state.snap && (state.snap.services || []).some((s) => (s.key || s.name) === svc));
+    const span = n > 1
+      ? `${evClock(run.first.ts)} → ${evClock(run.last.ts)}（共 ${n} 次）`
+      : `${new Date((e.ts || 0) * 1000).toLocaleString('zh-CN')}`;
+    // 端口消失 / 进程变动这类事件阈值是 0，显示「0 / 阈值 0」只会让人困惑
+    const meter = e.threshold > 0
+      ? `<dt>数值</dt><dd>${esc(String(e.value == null ? '—' : e.value))} / 阈值 ${esc(String(e.threshold))}</dd>`
+      : '';
+    return `
+      <li class="ev-detail" data-for="${esc(run.gid)}">
+        <dl class="ev-kv">
+          <dt>时间</dt><dd>${esc(span)}</dd>
+          <dt>级别</dt><dd>${esc(EV_LABEL[run.level] || '提示')}${e.muted ? '（静音期，未推送）' : ''}</dd>
+          ${meter}
+          <dt>主机</dt><dd>${esc(e.host || '—')}</dd>
+          <dt>Key</dt><dd><code>${esc(run.key)}</code></dd>
+        </dl>
+        ${hasSvc ? `<button class="btn ghost sm" data-goto="${esc(svc)}">在服务列表中查看</button>` : ''}
+      </li>`;
+  }
+
+  function syncEvFilter() {
+    document.querySelectorAll('#evFilter button')
+      .forEach((b) => b.classList.toggle('on', b.dataset.lvl === state.ev.lvl));
+  }
+
+  /** 页签切换：告警记录有自己的工具条，服务列表那排过滤项要让位 */
+  function setTab(name) {
+    document.querySelectorAll('.tab')
+      .forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+    $('tabServices').classList.toggle('hidden', name !== 'services');
+    $('tabEvents').classList.toggle('hidden', name !== 'events');
+    const panel = $('tabEvents').closest('.panel');
+    if (panel) panel.classList.toggle('ev-mode', name === 'events');
+    if (name === 'events') {
+      $('eventCount').classList.remove('hot');
+      renderEvents(true);   // 停在这一页时也按最新一帧重算（可能刚切过主机）
+    }
+  }
+
+  function renderEvents(force) {
+    const snap = state.snap || {};
+    const limit = Math.max(1, Number(snap.event_limit) || 200);
+    const events = (snap.events || []).slice(-limit);
     const list = $('eventList');
+    if (!list) return;
+    setText($('evWindow'), `每台主机保留最近 ${limit} 条 · 重启后清空`);
+
+    // 计数按当前保留窗口的全量算：切筛选时数字不跟着变，才知道还剩多少
+    const counts = { all: events.length, critical: 0, warn: 0, info: 0 };
+    events.forEach((e) => { counts[EV_FILTER[e.level] || 'info'] += 1; });
+    setText($('evNall'), String(counts.all));
+    setText($('evNcritical'), String(counts.critical));
+    setText($('evNwarn'), String(counts.warn));
+    setText($('evNinfo'), String(counts.info));
+    setText($('eventCount'), String(counts.all));
+    const newest = events[events.length - 1];
+    setText($('evNote'), newest ? `最近 ${fmtClock(newest.ts)}` : '—');
+
+    // 有新记录但用户不在这个页签：徽标变红，切过去再看
+    const top = newest ? newest.id : 0;
+    if (state.ev.top && top > state.ev.top && $('tabEvents').classList.contains('hidden')) {
+      $('eventCount').classList.add('hot');
+    }
+    state.ev.top = top;
+
+    const sig = `${counts.all}:${top}:${state.ev.lvl}:${state.ev.merge ? 1 : 0}:${state.ev.q}`;
+    if (!force && sig === state.ev.sig) return;
+    state.ev.sig = sig;
+
     if (!events.length) {
-      list.innerHTML = '<li class="empty">暂无告警记录</li>';
+      list.innerHTML = '<li class="empty">暂无告警记录：触发阈值、实例数偏离、端口消失时会记录在这里</li>';
       return;
     }
-    list.innerHTML = events.slice().reverse().map((e) => `
-      <li${e.muted ? ' class="muted"' : ''}>
-        <span class="t">${esc(e.time)}</span>
-        <span class="lvl ${esc(e.level)}"></span>
-        <span class="msg">${esc(e.message)}${e.muted ? '<em class="mtag">静音期</em>' : ''}</span>
-      </li>`).join('');
+    // 筛选 + 合并后按「新 → 旧」渲染，跨天插一条日期分隔
+    const shown = evVisible(events);
+    state.ev.map = new Map();
+    if (!shown.length) {
+      list.innerHTML = '<li class="empty">没有匹配的记录'
+        + '<button class="btn ghost sm" id="evReset" type="button">清除筛选</button></li>';
+      return;
+    }
+    const runs = evRuns(shown);
+    const html = [];
+    let day = '';
+    runs.forEach((run) => {
+      state.ev.map.set(run.gid, run);
+      const d = evDay(run.last.ts);
+      if (d.key !== day) {
+        day = d.key;
+        html.push(`<li class="ev-date">${esc(d.label)}</li>`);
+      }
+      html.push(evRowHtml(run));
+    });
+
+    // 粘在底部看历史时，新增记录会顶上来：按「底部距离」还原滚动位置，视线不跳
+    const body = list.parentElement;
+    const before = body ? body.scrollHeight - body.scrollTop : 0;
+    const scrolled = body && body.scrollTop > 8;
+    list.innerHTML = html.join('');
+    if (scrolled) body.scrollTop = body.scrollHeight - before;
+  }
+
+  function evRowHtml(run) {
+    const n = run.items.length;
+    const e = run.last;
+    const body = evBody(e);
+    const muted = run.items.every((x) => x.muted);
+    const open = state.ev.open.has(run.gid);
+    return `
+      <li class="ev-row${open ? ' open' : ''}${muted ? ' muted' : ''}" data-gid="${esc(run.gid)}" tabindex="0">
+        <span class="ev-t">${esc(evClock(e.ts))}</span>
+        <span class="ev-lvl ${esc(run.level)}">${esc(EV_LABEL[run.level] || '提示')}</span>
+        <span class="ev-main">
+          <span class="ev-title">${esc(body.title)}${muted ? '<em class="mtag">静音期</em>' : ''}</span>
+          ${body.msg ? `<span class="ev-msg">${esc(body.msg)}</span>` : ''}
+        </span>
+        ${n > 1 ? `<span class="ev-x" title="合并了 ${n} 条同类记录">×${n}</span>` : ''}
+        <svg class="ico ev-caret"><use href="#i-chev" /></svg>
+      </li>
+      ${open ? evDetailHtml(run) : ''}`;
+  }
+
+  function toggleEvRow(li) {
+    const gid = li.dataset.gid;
+    const run = state.ev.map.get(gid);
+    if (!run) return;
+    const open = !state.ev.open.has(gid);
+    if (open) state.ev.open.add(gid);
+    else state.ev.open.delete(gid);
+    li.classList.toggle('open', open);
+    const next = li.nextElementSibling;
+    if (open) li.insertAdjacentHTML('afterend', evDetailHtml(run));
+    else if (next && next.classList.contains('ev-detail')) next.remove();
+  }
+
+  /** 从告警跳到服务列表：定位到那一条并闪一下，避免用户再自己搜一遍 */
+  function focusService(key) {
+    const svc = ((state.snap && state.snap.services) || []).find((s) => (s.key || s.name) === key);
+    if (!svc) {
+      showToast({ level: 'info', title: '服务已不在列表', message: '这条告警对应的服务当前没有实例', time: '' });
+      return;
+    }
+    setTab('services');
+    const input = $('searchInput');
+    input.value = svcLabel(svc);
+    state.q = input.value;
+    resetOrder();
+    updateTable(state.snap);
+    requestAnimationFrame(() => {
+      const sel = `#svcBody tr[data-key="${String(key).replace(/["\\]/g, '\\$&')}"]`;
+      const tr = document.querySelector(sel);
+      if (!tr) return;
+      tr.classList.add('flash');
+      tr.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      setTimeout(() => tr.classList.remove('flash'), 1700);
+    });
+  }
+
+  function exportEvents() {
+    const snap = state.snap || {};
+    const limit = Math.max(1, Number(snap.event_limit) || 200);
+    const events = evVisible((snap.events || []).slice(-limit));
+    if (!events.length) {
+      showToast({ level: 'info', title: '没有可导出的记录', message: '当前筛选条件下为空', time: '' });
+      return;
+    }
+    const head = ['时间', '级别', '主机', '标题', '内容', 'key', '数值', '阈值', '静音期'];
+    const lines = [head.join(',')];
+    events.slice().reverse().forEach((e) => {
+      lines.push([
+        new Date((e.ts || 0) * 1000).toLocaleString('zh-CN'), EV_LABEL[e.level] || e.level,
+        e.host || '', e.title || '', e.message || '', e.key || '',
+        e.value == null ? '' : e.value, e.threshold == null ? '' : e.threshold,
+        e.muted ? '是' : '否',
+      ].map(csvCell).join(','));
+    });
+    downloadCsv(lines, 'pulse-alerts');
   }
 
   // ---------------------------------------------------------------- 总渲染
@@ -855,13 +1324,30 @@
     updateKpis(snap);
     renderAlertBar(snap);
     updateTable(snap);
-    renderEvents(snap);
+    renderEvents();
     updateMuteUI();
     handleEvents(snap);
     // 面板开着时服务列表还在变，业务线命中数要跟着重算，不能停在「—」
     const settings = $('settingsModal');
     if (settings && !settings.classList.contains('hidden')) {
       updateGroupPreview();
+      // 实例候选来自当前快照（哪些服务有端口实例），面板常开时会变 —— 5 秒刷一次
+      if (Date.now() - state.candAt > 5000) {
+        state.candAt = Date.now();
+        refreshRowCandidates();
+        fillBizPortList();
+      }
+    }
+    // 非 root 采集时端口读不全：实例身份会缺失，必须让用户看见而不是自己猜
+    const cov = snap.system && snap.system.port_coverage;
+    const pw = $('portWarn');
+    if (pw) {
+      const bad = cov != null && cov < 0.9;
+      pw.classList.toggle('hide', !bad);
+      pw.title = bad
+        ? `端口识别覆盖 ${Math.round(cov * 100)}%：读不到其他账户进程的 fd，实例身份不完整。`
+          + '请用 root 或 CAP_SYS_PTRACE 运行采集器。'
+        : '';
     }
   }
 
@@ -983,6 +1469,7 @@
     $('thSustain').value = th.sustain_seconds;
     $('thInstanceSustain').value = th.instance_sustain_seconds != null ? th.instance_sustain_seconds : 15;
     $('thCooldown').value = cfg.cooldown;
+    $('setEventLimit').value = cfg.event_limit != null ? cfg.event_limit : 200;
     $('thSystemCpu').value = th.system_cpu;
     $('thSystemMem').value = th.system_mem;
     $('thDisk').value = th.disk;
@@ -991,10 +1478,298 @@
     $('thCpuMode').value = th.cpu_mode === 'sum' ? 'sum' : 'max';
     $('thMemMode').value = th.mem_mode === 'sum' ? 'sum' : 'max';
     $('thAlertAll').checked = !!th.alert_all_services;
+    $('thPortBacklog').value = th.port_backlog != null ? th.port_backlog : 0;
+    $('thPortSustain').value = th.port_sustain_seconds != null ? th.port_sustain_seconds : 15;
+    $('thPortGap').value = th.port_gap_seconds != null ? th.port_gap_seconds : 30;
     $('thHideSystem').checked = !!cfg.hide_system;
     $('thBrowserNotify').checked = !!cfg.notify_browser;
     renderWatchList(cfg.watch || []);
     renderGroupList(cfg.groups || []);
+    renderPortGroupList(cfg.port_groups || []);
+  }
+
+  // ---------------------------------------------------------------- 实例级阈值
+  // 数据直接读写 row.dataset.watch，保存时 saveSettings 原样带走 —— 不引入新接口，
+  // 也就不会出现「新加的规则被前面那条 match 规则挡住」的问题。
+  function readWatch(row) {
+    try { return JSON.parse(row.dataset.watch || '{}') || {}; } catch (_) { return {}; }
+  }
+
+  function writeWatch(row, obj) {
+    row.dataset.watch = JSON.stringify(obj);
+  }
+
+  // 一条规则能不能命中某个服务 —— 口径必须和 Hub.WatchRule.hit 一致：
+  // 有 key 就按 key/名称精确匹配并忽略正则；否则正则 find（子串命中）几个字段；最后才比 name。
+  function ruleHit(rule, s) {
+    if (!rule) return false;
+    const key = (rule.key || '').trim();
+    const name = (rule.name || '').trim();
+    if (key) return key === (s.key || '') || key === (s.name || '');
+    const src = (rule.match || '').trim();
+    if (src) {
+      let rx;
+      try {
+        // Java 的行内标志 (?i) 在 JS 里不合法，转成 i 标志
+        const m = /^\(\?i\)/.exec(src);
+        rx = m ? new RegExp(src.slice(m[0].length), 'i') : new RegExp(src);
+      } catch (_) {
+        // Java 专属写法（如 \Q…\E）在 JS 里会抛错：按「不命中」处理，
+        // 宁可不给候选，也不能把别的服务的实例塞进来
+        return false;
+      }
+      return [s.key, s.artifact, s.cmd, s.exe, s.name]
+        .some((v) => v && rx.test(String(v)));
+    }
+    return !!name && name === (s.name || '');
+  }
+
+  /**
+   * 把快照里的端口实例按「第一条命中它的规则」分组。
+   * 和引擎口径一致（match 取第一条），所以被前面规则挡住的规则拿到的是空列表，
+   * 而不是把别人的实例塞进来 —— 后者点「+」存下去永远不会生效。
+   */
+  function ruleCandidates(rules) {
+    const services = (state.snap && state.snap.services) || [];
+    const out = rules.map(() => []);
+    services.forEach((s) => {
+      let idx = -1;
+      for (let i = 0; i < rules.length; i++) {
+        if (ruleHit(rules[i], s)) { idx = i; break; }
+      }
+      if (idx < 0) return;
+      const insts = (s.instances || []).filter((i) => i && i.id);
+      if (!insts.length) return;
+      const port = (i) => parseInt(String(i.id).replace('port:', ''), 10) || 0;
+      insts.sort((a, b) => port(a) - port(b));
+      out[idx].push({ svc: s.name || s.key || '', insts });
+    });
+    return out;
+  }
+
+  function fillRowDatalist(row, groups) {
+    const dl = row.querySelector('.wi-dl');
+    const pick = row.querySelector('.wi-pick');
+    const hint = row.querySelector('.wi-hint');
+    if (!dl) return;
+    dl.innerHTML = '';
+    const seen = new Set();
+    (groups || []).forEach((g) => {
+      g.insts.forEach((i) => {
+        if (seen.has(i.id)) return;
+        const port = portNum(i.id);
+        if (!port) return;
+        seen.add(i.id);
+        const o = document.createElement('option');
+        // value 只放端口号：选中后输入框里是 8080，不是 port:8080，读起来更直观
+        o.value = String(port);
+        o.textContent = `${port} · ${g.svc}`;
+        dl.appendChild(o);
+      });
+    });
+    if (pick) {
+      pick.placeholder = seen.size
+        ? `8080（本规则下 ${seen.size} 个端口，可下拉选）`
+        : '8080（本规则暂无实例，可直接手填）';
+    }
+    if (hint) {
+      hint.classList.toggle('hide', seen.size > 0);
+    }
+  }
+
+  /** 规则顺序以 DOM 为准（还没保存的规则也要参与「第一条命中」的计算） */
+  function refreshRowCandidates() {
+    const rows = Array.from(document.querySelectorAll('#watchList .watch-row'));
+    if (!rows.length) return;
+    const cands = ruleCandidates(rows.map(readWatch));
+    rows.forEach((row, i) => fillRowDatalist(row, cands[i]));
+  }
+
+  /** 阈值行：点标签展开，只在这一行里编辑该端口的独立阈值 */
+  function instRowEl(id, ov) {
+    const el = document.createElement('div');
+    el.className = 'wi-row';
+    el.dataset.inst = id;
+    const v = (k) => (ov && ov[k] != null ? ov[k] : '');
+    el.innerHTML = `
+        <span class="wi-id" title="实例身份 = port:<主端口>，端口不变就能跨重启追踪">${esc(id)}</span>
+        <input type="number" min="1" placeholder="CPU%" value="${v('cpu')}" data-f="cpu" />
+        <input type="number" min="1" placeholder="内存MB" value="${v('mem_mb')}" data-f="mem_mb" />
+        <input type="number" min="1" placeholder="积压" title="留空不判积压；填了才单独判这个端口" value="${v('backlog')}" data-f="backlog" />
+        <button class="wi-fold" type="button" title="收起（已填的阈值会保留）">收起</button>`;
+    return el;
+  }
+
+  /** "8080" / "port:8080" / 带空白的输入 → 端口号；非法返回 0 */
+  function portNum(v) {
+    const m = /(\d{1,5})/.exec(String(v == null ? '' : v));
+    const p = m ? parseInt(m[1], 10) : 0;
+    return p > 0 && p < 65536 ? p : 0;
+  }
+
+  /** 这条规则要监控的端口：ports 白名单 ∪ instances 里出现过的端口（旧配置只有后者） */
+  function watchPortList(item) {
+    const out = [];
+    const push = (p) => {
+      if (p && !out.includes(p)) out.push(p);
+    };
+    (Array.isArray(item.ports) ? item.ports : []).forEach((p) => push(portNum(p)));
+    Object.keys(item.instances || {}).forEach((k) => push(portNum(k)));
+    return out.sort((a, b) => a - b);
+  }
+
+  function portTagHtml(port, item, open) {
+    const ov = (item.instances || {})[`port:${port}`];
+    const hasTh = !!ov && Object.keys(ov).length > 0;
+    const cls = ['wi-tag'];
+    if (hasTh) cls.push('has-th');
+    if (open.has(port)) cls.push('on');
+    const th = hasTh
+      ? Object.keys(ov).map((k) => {
+        const n = k === 'cpu' ? 'CPU' : k === 'mem_mb' ? '内存' : '积压';
+        return `${n} ${ov[k]}${k === 'mem_mb' ? 'MB' : ''}`;
+      }).join(' · ')
+      : '未设独立阈值（跟随服务级）';
+    return `<span class="${cls.join(' ')}" data-port="${port}" title="${esc(th)}；点击可编辑阈值">`
+      + `<b>${port}</b>${hasTh ? '<i class="dot"></i>' : ''}`
+      + `<button class="wi-tag-x" type="button" title="不再监控该端口">×</button></span>`;
+  }
+
+  let wiDlSeq = 0;
+
+  /**
+   * 监控端口：输入框可下拉选本规则下的现有端口，也能手填；添加后以标签展示。
+   * 数据落在 watch[].ports（端口维度监控范围）和 watch[].instances（各端口阈值），
+   * 两者都直接写 row.dataset.watch，由面板的「保存」一起提交。
+   */
+  function watchInstsEl(row) {
+    const box = document.createElement('div');
+    box.className = 'watch-insts';
+    box._open = new Set();
+    const dlId = `wi-dl-${++wiDlSeq}`;
+    box.innerHTML = `
+        <div class="wi-head">
+          <span class="wi-title">监控端口</span>
+          <span class="wi-sub">留空 = 该服务全部端口；点标签可设这个端口的独立阈值</span>
+        </div>
+        <div class="wi-tags"></div>
+        <div class="wi-add">
+          <input class="wi-pick" list="${dlId}" placeholder="8080（可下拉选，也可手填）" />
+          <button class="wi-add-btn" type="button">+ 添加端口</button>
+        </div>
+        <div class="wi-ths"></div>
+        <p class="wi-hint hide">该规则没有匹配到带端口的服务：可能被前面的规则覆盖了，或服务还没上报端口</p>`;
+    const dl = document.createElement('datalist');
+    dl.id = dlId;
+    dl.className = 'wi-dl';
+    box.appendChild(dl);
+
+    const toast = (title, message) =>
+      showToast({ level: 'warn', title, message, time: fmtClock(Date.now() / 1000) });
+
+    function syncThresholds() {
+      const item = readWatch(row);
+      const insts = {};
+      box.querySelectorAll('.wi-ths .wi-row').forEach((r) => {
+        const one = {};
+        r.querySelectorAll('input[data-f]').forEach((inp) => {
+          const v = inp.value.trim();
+          if (v !== '' && Number(v) > 0) one[inp.dataset.f] = Number(v);
+        });
+        if (Object.keys(one).length) insts[r.dataset.inst] = one;
+      });
+      // 没展开编辑的端口：原样保留已有阈值，不能被这次的同步冲掉
+      Object.keys(item.instances || {}).forEach((k) => {
+        if (!insts[k] && !box._open.has(portNum(k))) insts[k] = item.instances[k];
+      });
+      if (Object.keys(insts).length) item.instances = insts; else delete item.instances;
+      writeWatch(row, item);
+    }
+
+    function render() {
+      const item = readWatch(row);
+      const ports = watchPortList(item);
+      // 旧配置只有 instances 没有 ports：补出白名单，保存后端口维度就按这些端口判
+      if (ports.length && !Array.isArray(item.ports)) {
+        item.ports = ports.slice();
+        writeWatch(row, item);
+      }
+      const tags = box.querySelector('.wi-tags');
+      tags.innerHTML = ports.length
+        ? ports.map((p) => portTagHtml(p, item, box._open)).join('')
+        : '<span class="wi-none">未指定 —— 该服务的全部端口都在监控范围内</span>';
+      const ths = box.querySelector('.wi-ths');
+      ths.innerHTML = '';
+      ports.filter((p) => box._open.has(p))
+        .forEach((p) => ths.appendChild(instRowEl(`port:${p}`, (item.instances || {})[`port:${p}`])));
+    }
+
+    function addPort() {
+      const pick = box.querySelector('.wi-pick');
+      const port = portNum(pick.value);
+      if (!port) {
+        toast('端口号不合法', '填 8080 或 port:8080 都行');
+        return;
+      }
+      const item = readWatch(row);
+      const ports = watchPortList(item);
+      if (ports.includes(port)) {
+        toast('该端口已在监控里', String(port));
+        pick.value = '';
+        return;
+      }
+      item.ports = ports.concat(port).sort((a, b) => a - b);
+      writeWatch(row, item);
+      pick.value = '';
+      render();
+    }
+
+    box.addEventListener('input', (e) => {
+      if (e.target.classList.contains('wi-pick')) return;
+      if (e.target.closest('.wi-ths')) syncThresholds();
+    });
+    box.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && e.target.classList.contains('wi-pick')) {
+        e.preventDefault();
+        addPort();
+      }
+    });
+    box.addEventListener('click', (e) => {
+      const item = readWatch(row);
+      // 先处理标签上的 ×，它嵌在标签里，不能被「展开」逻辑吃掉
+      if (e.target.classList.contains('wi-tag-x')) {
+        e.stopPropagation();
+        const port = portNum(e.target.closest('.wi-tag').dataset.port);
+        const ports = watchPortList(item).filter((p) => p !== port);
+        if (ports.length) item.ports = ports; else delete item.ports;
+        if (item.instances && item.instances[`port:${port}`]) {
+          delete item.instances[`port:${port}`];
+          if (!Object.keys(item.instances).length) delete item.instances;
+        }
+        box._open.delete(port);
+        writeWatch(row, item);
+        render();
+        return;
+      }
+      const tag = e.target.closest('.wi-tag');
+      if (tag) {
+        const port = portNum(tag.dataset.port);
+        if (box._open.has(port)) box._open.delete(port); else box._open.add(port);
+        render();
+        return;
+      }
+      if (e.target.classList.contains('wi-fold')) {
+        const id = e.target.closest('.wi-row').dataset.inst;
+        syncThresholds();
+        box._open.delete(portNum(id));
+        render();
+        return;
+      }
+      if (e.target.classList.contains('wi-add-btn')) addPort();
+    });
+
+    render();
+    return box;
   }
 
   function watchRowEl(item) {
@@ -1005,11 +1780,22 @@
     const text = item.name || item.key || item.match || '（规则）';
     el.innerHTML = `
         <span class="wn" title="${esc(item.key || item.match || item.name || '')}"><i class="wk">${kind}</i><span class="t">${esc(text)}</span></span>
-        <input type="number" min="1" placeholder="CPU%" value="${item.cpu != null ? item.cpu : ''}" data-f="cpu" />
-        <input type="number" min="1" placeholder="内存 MB" value="${item.mem_mb != null ? item.mem_mb : ''}" data-f="mem_mb" />
-        <input type="number" min="1" placeholder="实例数" title="期望实例数：填了就检查实际数量是否偏离，留空不检查"
-          value="${item.expected_instances != null ? item.expected_instances : ''}" data-f="expected_instances" />
+        <label class="wcell"><span>CPU %</span>
+          <input type="number" min="1" placeholder="CPU%" value="${item.cpu != null ? item.cpu : ''}" data-f="cpu" />
+        </label>
+        <label class="wcell"><span>内存 MB</span>
+          <input type="number" min="1" placeholder="内存 MB" value="${item.mem_mb != null ? item.mem_mb : ''}" data-f="mem_mb" />
+        </label>
+        <label class="wcell"><span>实例数</span>
+          <input type="number" min="1" placeholder="实例数" title="期望实例数：填了就检查实际数量是否偏离，留空不检查"
+            value="${item.expected_instances != null ? item.expected_instances : ''}" data-f="expected_instances" />
+        </label>
+        <label class="wcell"><span>端口数</span>
+          <input type="number" min="1" placeholder="端口数" title="期望监听端口数：共享端口时与实例数不同，留空不检查"
+            value="${item.expected_ports != null ? item.expected_ports : ''}" data-f="expected_ports" />
+        </label>
         <button class="rm" type="button" title="移出监控名单">移除</button>`;
+    el.appendChild(watchInstsEl(el));
     el.querySelector('.rm').addEventListener('click', () => {
       const box = el.parentElement;
       el.remove();
@@ -1028,6 +1814,8 @@
       return;
     }
     watch.forEach((w) => box.appendChild(watchRowEl(w)));
+    // 候选按「这条规则实际能命中哪些服务」来填，不能用全量快照
+    refreshRowCandidates();
   }
 
   function addWatchRule() {
@@ -1045,6 +1833,7 @@
     const empty = box.querySelector('.empty');
     if (empty) empty.remove();
     box.appendChild(watchRowEl({ match: rule }));
+    refreshRowCandidates();
     input.value = '';
   }
 
@@ -1126,11 +1915,153 @@
     updateGroupPreview();
   }
 
-  /** 按「配置顺序、先命中优先」估算每条业务线能收多少服务 */
+  // ---------------------------------------------------------------- 端口分组
+  // 只按端口归组：服务监听的端口与该组端口有交集就归进来。优先级高于业务线正则，
+  // 真正的归属在服务端 Hub.groupOf() 算，这里只负责编辑和命中数预估。
+
+  function pgTagHtml(port) {
+    return `<span class="wi-tag pg-tag" data-port="${port}" title="点击 × 移除该端口">`
+      + `<b>${port}</b><button class="wi-tag-x" type="button" title="移除该端口">×</button></span>`;
+  }
+
+  function portGroupRowEl(item) {
+    const el = document.createElement('div');
+    el.className = 'biz-row pg-row';
+    el.innerHTML = `
+        <input type="text" data-f="name" placeholder="分组名称" value="${esc(item.name || '')}" />
+        <div class="pg-cell">
+          <div class="pg-tags"></div>
+          <div class="pg-add">
+            <input class="pg-pick" list="bizPortList" placeholder="8080（可下拉选，也可手填）" />
+            <button class="pg-add-btn" type="button" title="添加端口">+</button>
+          </div>
+        </div>
+        <span class="cnt" title="按当前服务列表估算的命中数">—</span>
+        <button class="rm" type="button" title="删除这个分组">移除</button>`;
+
+    const ports = [];
+    (item.ports || []).forEach((p) => {
+      const n = parseInt(p, 10);
+      if (n > 0 && n < 65536 && !ports.includes(n)) ports.push(n);
+    });
+    ports.sort((a, b) => a - b);
+
+    const paint = () => {
+      const box = el.querySelector('.pg-tags');
+      box.innerHTML = ports.length
+        ? ports.map(pgTagHtml).join('')
+        : '<span class="pg-none">还没加端口，这行不会生效</span>';
+    };
+    paint();
+
+    const addPort = () => {
+      const pick = el.querySelector('.pg-pick');
+      const port = portNum(pick.value);
+      if (!port) {
+        groupWarn('端口号不合法：填 8080 或 port:8080 都行');
+        return;
+      }
+      if (ports.includes(port)) {
+        groupWarn('端口 ' + port + ' 已在这个分组里');
+        pick.value = '';
+        return;
+      }
+      ports.push(port);
+      ports.sort((a, b) => a - b);
+      pick.value = '';
+      paint();
+      updateGroupPreview();
+    };
+
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && e.target.classList.contains('pg-pick')) {
+        e.preventDefault();
+        addPort();
+      }
+    });
+    el.addEventListener('click', (e) => {
+      if (e.target.classList.contains('wi-tag-x')) {
+        e.stopPropagation();
+        const port = Number(e.target.closest('.pg-tag').dataset.port);
+        const at = ports.indexOf(port);
+        if (at >= 0) ports.splice(at, 1);
+        paint();
+        updateGroupPreview();
+        return;
+      }
+      if (e.target.classList.contains('pg-add-btn')) addPort();
+    });
+    el.querySelector('.rm').addEventListener('click', () => {
+      const box = el.parentElement;
+      el.remove();
+      if (box && !box.querySelector('.pg-row')) {
+        box.innerHTML = '<p class="empty">还没有端口分组。加一条后，监听这些端口的服务会归到同一组。</p>';
+      }
+      updateGroupPreview();
+    });
+    return el;
+  }
+
+  function renderPortGroupList(groups) {
+    const box = $('portGroupList');
+    box.innerHTML = '';
+    if (!groups.length) {
+      box.innerHTML = '<p class="empty">还没有端口分组。加一条后，监听这些端口的服务会归到同一组。</p>';
+    } else {
+      groups.forEach((g) => box.appendChild(portGroupRowEl(g)));
+    }
+    fillBizPortList();
+    updateGroupPreview();
+  }
+
+  /** 端口候选：当前快照里所有服务监听端口的并集，去重升序 */
+  function fillBizPortList() {
+    const dl = $('bizPortList');
+    if (!dl) return;
+    const set = new Set();
+    ((state.snap && state.snap.services) || []).forEach((s) => {
+      (s.ports || []).forEach((p) => set.add(Number(p)));
+    });
+    dl.innerHTML = [...set].filter((p) => p > 0).sort((a, b) => a - b)
+      .map((p) => `<option value="${p}">${p}</option>`).join('');
+  }
+
+  function addPortGroup() {
+    const nameEl = $('portGroupNameInput');
+    const name = nameEl.value.trim();
+    if (!name) {
+      groupWarn('分组名称不能为空');
+      nameEl.focus();
+      return;
+    }
+    const names = Array.from(document.querySelectorAll('#portGroupList .pg-row'))
+      .map((r) => r.querySelector('[data-f="name"]').value.trim());
+    if (names.includes(name)) {
+      groupWarn('端口分组「' + name + '」已存在');
+      nameEl.focus();
+      return;
+    }
+    const box = $('portGroupList');
+    const empty = box.querySelector('.empty');
+    if (empty) empty.remove();
+    box.appendChild(portGroupRowEl({ name, ports: [] }));
+    nameEl.value = '';
+    nameEl.focus();
+    updateGroupPreview();
+  }
+
+  /**
+   * 命中数预估：端口分组优先，剩下的按业务线顺序先命中优先 —— 和服务端 groupOf() 同一口径。
+   * 这里算错的话，运营会按错的数字调配置，所以两边的顺序必须一致。
+   */
   function updateGroupPreview() {
-    const rows = Array.from(document.querySelectorAll('#groupList .biz-row'));
+    const pgRows = Array.from(document.querySelectorAll('#portGroupList .pg-row'));
+    const lineRows = Array.from(document.querySelectorAll('#groupList .biz-row'));
     const services = (state.snap && state.snap.services) || [];
-    const compiled = rows.map((row) => {
+
+    const pgPorts = pgRows.map((row) => Array.from(row.querySelectorAll('.pg-tag'))
+      .map((t) => Number(t.dataset.port)).filter((p) => p > 0));
+    const compiled = lineRows.map((row) => {
       const input = row.querySelector('[data-f="match"]');
       const text = input.value.trim();
       input.classList.remove('bad');
@@ -1142,21 +2073,68 @@
         return false;
       }
     });
-    const counts = rows.map(() => 0);
+
+    // 同一个端口配在两条分组里：后面的那条永远轮不到，标出来而不是让人猜
+    const owner = new Map();
+    pgRows.forEach((row, i) => {
+      row.querySelectorAll('.pg-tag').forEach((t) => {
+        const p = Number(t.dataset.port);
+        const first = owner.get(p);
+        if (first === undefined) {
+          owner.set(p, i);
+          return;
+        }
+        if (first !== i) {
+          const ownerName = pgRows[first].querySelector('[data-f="name"]').value.trim() || `第 ${first + 1} 条`;
+          t.classList.add('dup');
+          t.title = `端口 ${p} 已被「${ownerName}」占用，这里不会生效`;
+        } else {
+          t.classList.remove('dup');
+        }
+      });
+    });
+
+    const pgCounts = pgRows.map(() => 0);
+    const lineCounts = lineRows.map(() => 0);
     let ungrouped = 0;
     services.forEach((s) => {
+      const ports = Array.isArray(s.ports) ? s.ports.map(Number) : [];
+      for (let i = 0; i < pgPorts.length; i += 1) {
+        if (pgPorts[i].length && ports.some((p) => pgPorts[i].includes(p))) {
+          pgCounts[i] += 1;
+          return;
+        }
+      }
       for (let i = 0; i < compiled.length; i += 1) {
         const re = compiled[i];
         if (!re) continue;
         if (GROUP_FIELDS.some((f) => re.test(s[f] || ''))) {
-          counts[i] += 1;
+          lineCounts[i] += 1;
           return;
         }
       }
       ungrouped += 1;
     });
+
+    let pgPending = 0;
+    pgRows.forEach((row, i) => {
+      const cnt = row.querySelector('.cnt');
+      if (!pgPorts[i].length) {
+        pgPending += 1;
+        cnt.textContent = '—';
+        cnt.classList.remove('zero');
+        cnt.title = '还没加端口，这条分组不会生效';
+        return;
+      }
+      cnt.textContent = services.length ? String(pgCounts[i]) : '—';
+      cnt.classList.toggle('zero', services.length > 0 && pgCounts[i] === 0);
+      cnt.title = services.length
+        ? `当前 ${services.length} 个服务里 ${pgCounts[i]} 个监听了这些端口（优先于业务线）`
+        : '采集数据就绪后显示命中数';
+    });
+
     let invalid = 0;
-    rows.forEach((row, i) => {
+    lineRows.forEach((row, i) => {
       const matchInput = row.querySelector('[data-f="match"]');
       const cnt = row.querySelector('.cnt');
       const broken = compiled[i] === false;
@@ -1169,14 +2147,32 @@
         return;
       }
       matchInput.removeAttribute('title');
-      cnt.textContent = services.length ? String(counts[i]) : '—';
-      cnt.classList.toggle('zero', services.length > 0 && counts[i] === 0);
+      cnt.textContent = services.length ? String(lineCounts[i]) : '—';
+      cnt.classList.toggle('zero', services.length > 0 && lineCounts[i] === 0);
       cnt.title = services.length
-        ? `当前 ${services.length} 个服务里命中 ${counts[i]} 个（按顺序，先命中的业务线优先）`
+        ? `当前 ${services.length} 个服务里命中 ${lineCounts[i]} 个（端口分组优先，其余按顺序先命中优先）`
         : '采集数据就绪后显示命中数';
     });
+
+    const pgSum = $('portGroupSummary');
+    if (pgSum) {
+      if (!pgRows.length) {
+        pgSum.textContent = '';
+        pgSum.className = 'biz-sum';
+      } else if (!services.length) {
+        pgSum.textContent = '采集数据就绪后会显示每条分组的命中数';
+        pgSum.className = 'biz-sum';
+      } else {
+        const hit = pgCounts.reduce((a, b) => a + b, 0);
+        pgSum.textContent = pgPending
+          ? `端口分组命中 ${hit} 个服务；还有 ${pgPending} 条分组没加端口（不会生效）`
+          : `端口分组命中 ${hit} 个服务（优先于业务线正则）`;
+        pgSum.className = pgPending ? 'biz-sum warn' : 'biz-sum';
+      }
+    }
+
     const sum = $('groupSummary');
-    if (!rows.length) {
+    if (!lineRows.length) {
       sum.textContent = '';
       sum.className = 'biz-sum';
     } else if (invalid > 0) {
@@ -1194,6 +2190,12 @@
   }
 
   async function saveSettings() {
+    const eventLimit = Number($('setEventLimit').value);
+    if (!Number.isInteger(eventLimit) || eventLimit < 40 || eventLimit > 1000) {
+      $('setEventLimit').focus();
+      showToast({ level: 'warn', title: '告警记录保留条数无效', message: '请输入 40～1000 之间的整数', time: '' });
+      return;
+    }
     const watch = Array.from(document.querySelectorAll('#watchList .watch-row')).map((row) => {
       let item;
       try { item = JSON.parse(row.dataset.watch || '{}'); } catch (_) { item = { name: row.dataset.key || '' }; }
@@ -1201,10 +2203,13 @@
       const cpu = row.querySelector('[data-f="cpu"]').value;
       const mem = row.querySelector('[data-f="mem_mb"]').value;
       const expect = row.querySelector('[data-f="expected_instances"]').value;
+      const expectPort = row.querySelector('[data-f="expected_ports"]').value;
       if (cpu !== '') out.cpu = Number(cpu); else delete out.cpu;
       if (mem !== '') out.mem_mb = Number(mem); else delete out.mem_mb;
       if (expect !== '' && Number(expect) > 0) out.expected_instances = Number(expect);
       else delete out.expected_instances;
+      if (expectPort !== '' && Number(expectPort) > 0) out.expected_ports = Number(expectPort);
+      else delete out.expected_ports;
       return out;
     }).filter((it) => it && (it.key || it.name || it.match));
 
@@ -1235,13 +2240,37 @@
       return;
     }
 
+    // 端口分组：名称必填、至少一个端口；端口从标签上读，天然不会重复
+    const portGroups = [];
+    let pgErr = '';
+    Array.from(document.querySelectorAll('#portGroupList .pg-row')).forEach((row) => {
+      const name = row.querySelector('[data-f="name"]').value.trim();
+      const ports = Array.from(row.querySelectorAll('.pg-tag'))
+        .map((t) => Number(t.dataset.port)).filter((p) => p > 0).sort((a, b) => a - b);
+      if (!name && !ports.length) return;
+      if (!name) { pgErr = '有一条端口分组没填名称'; return; }
+      if (!ports.length) { pgErr = '端口分组「' + name + '」还没加端口'; return; }
+      portGroups.push({ name, ports });
+    });
+    if (pgErr) {
+      groupWarn(pgErr);
+      return;
+    }
+    const dupPg = portGroups.map((g) => g.name).find((n, i, arr) => arr.indexOf(n) !== i);
+    if (dupPg) {
+      groupWarn('端口分组名称重复：' + dupPg);
+      return;
+    }
+
     const patch = {
       interval: Number($('setInterval').value),
       cooldown: Number($('thCooldown').value),
+      event_limit: eventLimit,
       hide_system: $('thHideSystem').checked,
       notify_browser: $('thBrowserNotify').checked,
       watch,
       groups,
+      port_groups: portGroups,
       thresholds: {
         system_cpu: Number($('thSystemCpu').value),
         system_mem: Number($('thSystemMem').value),
@@ -1252,6 +2281,9 @@
         mem_mode: $('thMemMode').value,
         sustain_seconds: Number($('thSustain').value),
         instance_sustain_seconds: Number($('thInstanceSustain').value),
+        port_backlog: Number($('thPortBacklog').value) || 0,
+        port_sustain_seconds: Number($('thPortSustain').value) || 0,
+        port_gap_seconds: Number($('thPortGap').value) || 0,
         alert_all_services: $('thAlertAll').checked,
       },
     };
@@ -1261,9 +2293,12 @@
       $('showSystem').checked = state.showSystem;
       resetOrder();
       if (state.snap) {
-        // 立刻放开工具栏「按业务线」开关，不用等下一帧快照
+        // 立刻放开工具栏的分组开关，不用等下一帧快照
         state.snap.groups = state.cfg.groups || [];
+        state.snap.port_groups = state.cfg.port_groups || [];
+        state.snap.event_limit = state.cfg.event_limit;
         updateTable(state.snap);
+        renderEvents(true);
       }
       closeModal($('settingsModal'));
       if (state.cfg.notify_browser && 'Notification' in window && Notification.permission === 'default') {
@@ -1532,6 +2567,19 @@
     return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   }
 
+  /** 带 BOM 的 CSV：Excel 直接双击打开不乱码 */
+  function downloadCsv(lines, prefix) {
+    const blob = new Blob([`\ufeff${lines.join('\r\n')}`], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    a.download = `${prefix}-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`
+      + `-${pad(d.getHours())}${pad(d.getMinutes())}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+  }
+
   function exportCsv() {
     if (!state.snap) return;
     const list = filterServices(state.snap);
@@ -1549,20 +2597,22 @@
         s.username || '', s.artifact || s.exe || '', s.watched ? '是' : '否',
       ].map(csvCell).join(','));
     });
-    const blob = new Blob([`\ufeff${lines.join('\r\n')}`], { type: 'text/csv;charset=utf-8' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    const d = new Date();
-    const pad = (n) => String(n).padStart(2, '0');
-    a.download = `pulse-services-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.csv`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+    downloadCsv(lines, 'pulse-services');
   }
 
   // ---------------------------------------------------------------- 弹窗
-  const openModal = (el) => el.classList.remove('hidden');
+  // 有弹窗时给 body 打标记：右下角提示条会盖住弹窗底部按钮，交给 CSS 收起来
+  const syncModalFlag = () => {
+    document.body.classList.toggle('modal-open',
+      !!document.querySelector('.modal:not(.hidden)'));
+  };
+  const openModal = (el) => {
+    el.classList.remove('hidden');
+    syncModalFlag();
+  };
   function closeModal(el) {
     el.classList.add('hidden');
+    syncModalFlag();
     if (el.id === 'detailModal') {
       clearInterval(state.detailTimer);
       state.detailName = null;
@@ -1573,12 +2623,52 @@
   // ---------------------------------------------------------------- 绑定
   function bindUi() {
     document.querySelectorAll('.tab').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        $('tabServices').classList.toggle('hidden', btn.dataset.tab !== 'services');
-        $('tabEvents').classList.toggle('hidden', btn.dataset.tab !== 'events');
-      });
+      btn.addEventListener('click', () => setTab(btn.dataset.tab));
+    });
+
+    // ---- 告警记录：级别筛选 / 搜索 / 合并重复 / 展开明细 / 导出
+    $('evFilter').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-lvl]');
+      if (!btn) return;
+      state.ev.lvl = btn.dataset.lvl;
+      store.set('evLvl', state.ev.lvl);
+      syncEvFilter();
+      renderEvents(true);
+    });
+    $('evSearch').addEventListener('input', (e) => {
+      state.ev.q = e.target.value;
+      renderEvents(true);
+    });
+    $('evMerge').addEventListener('change', (e) => {
+      state.ev.merge = e.target.checked;
+      store.set('evMerge', state.ev.merge);
+      renderEvents(true);
+    });
+    $('evExport').addEventListener('click', exportEvents);
+    $('eventList').addEventListener('click', (e) => {
+      if (e.target.closest('#evReset')) {
+        state.ev.lvl = 'all';
+        state.ev.q = '';
+        $('evSearch').value = '';
+        store.set('evLvl', 'all');
+        syncEvFilter();
+        renderEvents(true);
+        return;
+      }
+      const goto = e.target.closest('button[data-goto]');
+      if (goto) {
+        focusService(goto.dataset.goto);
+        return;
+      }
+      const row = e.target.closest('li.ev-row');
+      if (row) toggleEvRow(row);
+    });
+    $('eventList').addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const row = e.target.closest('li.ev-row');
+      if (!row) return;
+      e.preventDefault();
+      toggleEvRow(row);
     });
 
     $('svcBody').addEventListener('click', (ev) => {
@@ -1664,6 +2754,11 @@
       if (e.key === 'Enter') { e.preventDefault(); addGroup(); }
     });
     $('groupList').addEventListener('input', updateGroupPreview);
+    $('portGroupAdd').addEventListener('click', addPortGroup);
+    $('portGroupNameInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); addPortGroup(); }
+    });
+    $('portGroupList').addEventListener('input', updateGroupPreview);
 
     $('muteBtn').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1739,6 +2834,8 @@
     const saved = store.get('theme', null);
     applyTheme(saved || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
     bindUi();
+    syncEvFilter();
+    $('evMerge').checked = !!state.ev.merge;
     $('onlyWatched').checked = !!state.onlyWatched;
     $('onlyPorts').checked = !!state.onlyPorts;
     $('groupToggle').checked = !!state.groupOn;
@@ -1755,13 +2852,14 @@
     }
 
     // 先拿主机清单：恢复上次查看的机器；那台机器已下线就退回在线的一台
-    try {
-      const hl = await api('/api/hosts');
-      renderHosts(hl.hosts, hl.active);
-    } catch (_) { /* 还没有任何采集器推送 */ }
+    await refreshHosts();
 
     await scheduleRefresh();
     seedHistory();
+
+    // 下拉里的「在线 / 离线 / 几分钟无数据」不能只靠 SSE 帧喂：采集器全停时没有帧，
+    // 最后状态会一直挂着。5 秒对一次主机清单，页面不可见时跳过。
+    setInterval(() => { if (!document.hidden) refreshHosts(); }, 5000);
 
     if (!('EventSource' in window)) {
       setConn(false, '轮询模式');

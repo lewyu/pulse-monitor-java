@@ -7,11 +7,13 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 采样引擎：把「进程行 + 系统指标」聚合成一份服务视图。
@@ -148,13 +150,19 @@ public final class Engine {
     /** 采集一次，返回未附加告警信息的原始快照。 */
     public Map<String, Object> collectOnce() {
         double now = System.currentTimeMillis() / 1000.0;
+        if (!running) {
+            // --once：端口扫描线程还没启动，先同步扫一次，否则 instances 全是空
+            ports.scanNow();
+        }
         List<ProcRow> rows = source.sample();
         Map<Integer, List<Integer>> portMap = ports.snapshot();
+        Map<Integer, PortScanner.Stat> portStats = ports.stats();
         Map<String, Object> system = probe.collect();
         long memTotal = M.l(M.asMap(system.get("mem")).get("total"), 0);
 
         ServiceAggregator.Result res = aggregator.aggregate(
-                rows, portMap, enricher::meta, identities::of, new HashSet<>(exclude), memTotal, now);
+                rows, portMap, portStats,
+                enricher::meta, identities::of, new HashSet<>(exclude), memTotal, now);
         procRows = res.details;
         if (now % 60 < interval) {
             enricher.prune(res.alive);
@@ -164,6 +172,8 @@ public final class Engine {
         system.put("load", Collections.emptyList());
         system.put("proc_count", res.alive.size());
         system.put("thread_count", res.threadTotal);
+        // 端口可读进程占比：非 root 下会明显小于 1，前端据此提示「实例身份不完整」
+        system.put("port_coverage", M.round(ports.coverage(), 3));
 
         Map<String, Object> host = M.of(
                 "name", hostName,

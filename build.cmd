@@ -1,5 +1,5 @@
 @echo off
-rem Pulse - ä¸€é”®æ„å»ºï¼ˆç”Ÿæˆ pulse-collector.jar / pulse-web.jarï¼‰
+rem Pulse - Ò»¼ü¹¹½¨£¨Éú³É pulse-collector.jar / pulse-web.jar£©
 setlocal
 cd /d "%~dp0"
 
@@ -8,19 +8,19 @@ where mvn >nul 2>nul && set "MVN=mvn"
 if not defined MVN if exist "%USERPROFILE%\.workbuddy\tools\apache-maven-3.9.9\bin\mvn.cmd" set "MVN=%USERPROFILE%\.workbuddy\tools\apache-maven-3.9.9\bin\mvn.cmd"
 
 if not defined MVN (
-  echo [x] æœªæ‰¾åˆ° Mavenã€‚è¯·å®‰è£… Mavenï¼Œæˆ–ç”¨ IntelliJ IDEA ç›´æ¥æ‰“å¼€æœ¬ç›®å½•çš„ pom.xml æ„å»ºã€‚
+  echo [x] Î´ÕÒµ½ Maven¡£Çë°²×° Maven£¬»òÓÃ IntelliJ IDEA Ö±½Ó´ò¿ª±¾Ä¿Â¼µÄ pom.xml ¹¹½¨¡£
   pause
   exit /b 1
 )
 
 call "%MVN%" -B -DskipTests package
 if errorlevel 1 (
-  echo [x] æ„å»ºå¤±è´¥
+  echo [x] ¹¹½¨Ê§°Ü
   pause
   exit /b 1
 )
 echo.
-echo [ok] æ„å»ºå®Œæˆï¼š
-echo      pulse-web\target\pulse-web.jar        ï¼ˆWeb å±‚ï¼‰
-echo      pulse-collector\target\pulse-collector.jar ï¼ˆé‡‡é›†å™¨ï¼‰
+echo [ok] ¹¹½¨Íê³É£º
+echo      pulse-web\target\pulse-web.jar        £¨Web ²ã£©
+echo      pulse-collector\target\pulse-collector.jar £¨²É¼¯Æ÷£©
 pause

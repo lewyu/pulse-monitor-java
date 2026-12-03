@@ -1,6 +1,7 @@
 {
   "interval": 1,
   "cooldown": 60,
+  "event_limit": 500,
   "thresholds": {
     "system_cpu": 85,
     "system_mem": 85,
@@ -11,26 +12,33 @@
     "mem_mode": "max",
     "alert_all_services": false,
     "sustain_seconds": 4,
-    "instance_sustain_seconds": 15
+    "instance_sustain_seconds": 15,
+    "port_backlog": 0,
+    "port_sustain_seconds": 15,
+    "port_gap_seconds": 30
   },
   "watch": [
     {
+      "key": "comm:WorkBuddy.exe",
       "name": "WorkBuddy.exe"
     },
     {
-      "key": "comm:python.exe",
-      "name": "python.exe"
-    },
-    {
-      "key": "comm:Weixin.exe",
-      "name": "Weixin.exe"
-    },
-    {
-      "key": "comm:idea64.exe",
-      "name": "idea64.exe"
+      "key": "comm:java.exe",
+      "name": "java.exe"
     }
   ],
   "groups": [],
+  "port_groups": [
+    {
+      "name": "java",
+      "ports": [
+        122,
+        1230,
+        8777,
+        18488
+      ]
+    }
+  ],
   "exclude": [
     "Idle",
     "System Idle Process",
@@ -39,5 +47,5 @@
   ],
   "notify_browser": true,
   "hide_system": true,
-  "mute_until": 1796212299.451
+  "mute_until": 1796201915.81
 }

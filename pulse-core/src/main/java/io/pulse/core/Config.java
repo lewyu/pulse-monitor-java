@@ -61,6 +61,11 @@ public final class Config {
         return Math.max(5, M.i(data.get("cooldown"), 60));
     }
 
+    /** 每台主机保留的最近告警事件数；只在内存中，重启后清空。 */
+    public int eventLimit() {
+        return Math.min(1000, Math.max(40, M.i(data.get("event_limit"), 200)));
+    }
+
     public List<Map<String, Object>> watch() {
         List<Map<String, Object>> out = new ArrayList<>();
         List<Object> raw = M.asList(data.get("watch"));
@@ -88,6 +93,31 @@ public final class Config {
             for (Object o : raw) {
                 Map<String, Object> m = M.asMap(o);
                 if (m == null || M.blank(M.s(m.get("name"), ""))) {
+                    continue;
+                }
+                out.add(m);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 端口分组：按「服务在监听哪些端口」把服务归组，也是纯视图概念（不影响告警）。
+     *
+     * <p>优先级高于 {@link #groups()}：端口是显式点名的，比正则模糊匹配更确定，
+     * 所以先按端口归组，没命中再走业务线正则。
+     */
+    public List<Map<String, Object>> portGroups() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        List<Object> raw = M.asList(data.get("port_groups"));
+        if (raw != null) {
+            for (Object o : raw) {
+                Map<String, Object> m = M.asMap(o);
+                if (m == null || M.blank(M.s(m.get("name"), ""))) {
+                    continue;
+                }
+                List<Object> ports = M.asList(m.get("ports"));
+                if (ports == null || ports.isEmpty()) {
                     continue;
                 }
                 out.add(m);
@@ -188,13 +218,20 @@ public final class Config {
                 "alert_all_services", false,
                 "sustain_seconds", 4.0,
                 // 实例数与期望不一致时的防抖：发布重启会短暂少实例，别刚少一个就报
-                "instance_sustain_seconds", 15.0);
+                "instance_sustain_seconds", 15.0,
+                // 端口积压（LISTEN 队列里未被 accept 的连接数）：0 = 关闭
+                "port_backlog", 0.0,
+                "port_sustain_seconds", 15.0,
+                // 端口从「在监听」变「消失」要持续多久才报，必须 ≥ 2 个扫描周期（15s）
+                "port_gap_seconds", 30.0);
         return M.of(
                 "interval", 2.0,
                 "cooldown", 60L,
+                "event_limit", 200,
                 "thresholds", th,
                 "watch", new ArrayList<>(),
                 "groups", new ArrayList<>(),
+                "port_groups", new ArrayList<>(),
                 "exclude", new ArrayList<>(Arrays.asList("Idle", "System Idle Process", "Memory Compression", "Registry")),
                 "notify_browser", true,
                 "hide_system", true,
@@ -229,6 +266,7 @@ public final class Config {
     private static void sanitize(Map<String, Object> d) {
         d.put("interval", Math.min(10.0, Math.max(0.5, M.d(d.get("interval"), 2.0))));
         d.put("cooldown", Math.max(5, M.i(d.get("cooldown"), 60)));
+        d.put("event_limit", Math.min(1000, Math.max(40, M.i(d.get("event_limit"), 200))));
         d.put("mute_until", Math.max(0.0, M.d(d.get("mute_until"), 0)));
 
         Map<String, Object> th = d.get("thresholds") instanceof Map
@@ -251,6 +289,11 @@ public final class Config {
         th.put("sustain_seconds", Math.min(600.0, Math.max(0.0, M.d(th.get("sustain_seconds"), 4.0))));
         th.put("instance_sustain_seconds",
                 Math.min(3600.0, Math.max(0.0, M.d(th.get("instance_sustain_seconds"), 15.0))));
+        th.put("port_backlog", Math.min(1_000_000.0, Math.max(0.0, M.d(th.get("port_backlog"), 0))));
+        th.put("port_sustain_seconds",
+                Math.min(3600.0, Math.max(0.0, M.d(th.get("port_sustain_seconds"), 15.0))));
+        th.put("port_gap_seconds",
+                Math.min(3600.0, Math.max(0.0, M.d(th.get("port_gap_seconds"), 30.0))));
         d.put("thresholds", th);
 
         List<Object> watchOut = new ArrayList<>();
@@ -296,6 +339,60 @@ public final class Config {
                 if (expect > 0) {
                     entry.put("expected_instances", expect);
                 }
+                // 期望端口数：有端口的服务才用得上；和实例数分开，共享端口时两者会不等
+                int expectPorts = (int) Math.max(0, Math.min(10000, M.l(item.get("expected_ports"), 0)));
+                if (expectPorts > 0) {
+                    entry.put("expected_ports", expectPorts);
+                }
+                // 监控端口白名单：只对这些端口做「消失 / 积压 / 端口数」判定。
+                // 留空 = 该服务全部监听端口（默认，兼容没有这个字段的旧配置）
+                List<Object> rawPorts = M.asList(item.get("ports"));
+                if (rawPorts != null) {
+                    List<Object> cleanPorts = new ArrayList<>();
+                    for (Object po : rawPorts) {
+                        int p = (int) M.l(po, 0);
+                        if (p <= 0 || p >= 65536 || cleanPorts.contains(p)) {
+                            continue;
+                        }
+                        if (cleanPorts.size() >= 64) {
+                            break;
+                        }
+                        cleanPorts.add(p);
+                    }
+                    if (!cleanPorts.isEmpty()) {
+                        entry.put("ports", cleanPorts);
+                    }
+                }
+                // 单实例阈值覆盖：key 是 instId（port:8881），只接受稳定身份
+                Map<String, Object> instOv = M.asMap(item.get("instances"));
+                if (instOv != null && !instOv.isEmpty()) {
+                    Map<String, Object> clean = M.of();
+                    for (Map.Entry<String, Object> oe : instOv.entrySet()) {
+                        String iid = M.s(oe.getKey(), "").trim();
+                        // 手写配置常把 key 写成裸端口号：补成标准 instId，否则永远对不上实例、
+                        // 而且不会报错 —— 典型的「配了没效果」
+                        if (iid.matches("\\d{1,5}")) {
+                            iid = "port:" + iid;
+                        }
+                        Map<String, Object> one = M.asMap(oe.getValue());
+                        if (iid.isEmpty() || one == null) {
+                            continue;
+                        }
+                        Map<String, Object> ov = M.of();
+                        for (String f : new String[]{"cpu", "mem_mb", "backlog"}) {
+                            Object v = one.get(f);
+                            if (v != null && !"".equals(v)) {
+                                ov.put(f, M.d(v, 0));
+                            }
+                        }
+                        if (!ov.isEmpty()) {
+                            clean.put(iid, ov);
+                        }
+                    }
+                    if (!clean.isEmpty()) {
+                        entry.put("instances", clean);
+                    }
+                }
                 watchOut.add(entry);
             }
         }
@@ -323,6 +420,43 @@ public final class Config {
         }
         d.put("groups", groups);
 
+        // 端口分组：name + ports，ports 为空的分组匹配不到任何服务，直接丢掉
+        List<Object> portGroups = new ArrayList<>();
+        List<String> pgNames = new ArrayList<>();
+        List<Object> rawPg = M.asList(d.get("port_groups"));
+        if (rawPg != null) {
+            for (Object o : rawPg) {
+                Map<String, Object> item = M.asMap(o);
+                if (item == null) {
+                    continue;
+                }
+                String name = M.s(item.get("name"), "").trim();
+                if (name.isEmpty() || pgNames.contains(name)) {
+                    continue; // 名称必填；重名后面那条不会生效，留着只会让人困惑
+                }
+                List<Object> ports = new ArrayList<>();
+                List<Object> rawPorts = M.asList(item.get("ports"));
+                if (rawPorts != null) {
+                    for (Object po : rawPorts) {
+                        int p = (int) M.l(po, 0);
+                        if (p <= 0 || p >= 65536 || ports.contains(p)) {
+                            continue;
+                        }
+                        if (ports.size() >= 64) {
+                            break;
+                        }
+                        ports.add(p);
+                    }
+                }
+                if (ports.isEmpty()) {
+                    continue;
+                }
+                pgNames.add(name);
+                portGroups.add(M.of("name", name, "ports", ports));
+            }
+        }
+        d.put("port_groups", portGroups);
+
         List<Object> ex = new ArrayList<>();
         List<Object> rawEx = M.asList(d.get("exclude"));
         if (rawEx != null) {
@@ -334,6 +468,9 @@ public final class Config {
             }
         }
         d.put("exclude", ex);
+        // ports_ignore 已移除：旧配置 / 旧面板提交里残留的键读到就丢掉，
+        // 否则会出现「文件里有、界面上没有」的幽灵配置（sanitize 只归一化已知键，不删未知键）
+        d.remove("ports_ignore");
         d.put("notify_browser", M.b(d.get("notify_browser"), true));
         d.put("hide_system", M.b(d.get("hide_system"), true));
     }

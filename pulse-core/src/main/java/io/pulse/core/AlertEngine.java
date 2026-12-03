@@ -46,20 +46,26 @@ public final class AlertEngine {
         }
     }
 
-    /** 服务上一帧的进程集合与监控状态（label 用于「已退出」时还能叫出名字）。 */
+    /** 服务上一帧的进程集合、监听端口与监控状态（label 用于「已退出」时还能叫出名字）。 */
     private static final class Life {
         private final Set<Integer> pids;
+        private final Set<Integer> ports;
         private final boolean watched;
         private final String label;
 
-        Life(Set<Integer> pids, boolean watched, String label) {
+        Life(Set<Integer> pids, Set<Integer> ports, boolean watched, String label) {
             this.pids = pids;
+            this.ports = ports;
             this.watched = watched;
             this.label = label;
         }
 
         Set<Integer> pids() {
             return pids;
+        }
+
+        Set<Integer> ports() {
+            return ports;
         }
 
         boolean watched() {
@@ -81,6 +87,8 @@ public final class AlertEngine {
     private final Map<String, String> active = new HashMap<>();
     private final Map<String, Double> aboveSince = new HashMap<>();
     private final Map<String, Life> life = new HashMap<>();
+    /** 端口消失的起点时间：key = svc:<id>:port:<port>:gone。 */
+    private final Map<String, Double> portGoneSince = new HashMap<>();
     /** 静音期间被抑制的告警（key -> 事件），解除静音时汇总补报一次。 */
     private final Map<String, Map<String, Object>> suppressed = new LinkedHashMap<>();
     private boolean muted;
@@ -116,9 +124,18 @@ public final class AlertEngine {
     }
 
     public synchronized List<Map<String, Object>> recentEvents(int limit) {
+        trimEvents();
         List<Map<String, Object>> all = new ArrayList<>(events);
-        int from = Math.max(0, all.size() - limit);
+        int from = Math.max(0, all.size() - Math.max(0, limit));
         return new ArrayList<>(all.subList(from, all.size()));
+    }
+
+    /** 配置调小后立即淘汰旧事件，不必等下一条告警产生。 */
+    public synchronized void trimEvents() {
+        int limit = config.eventLimit();
+        while (events.size() > limit) {
+            events.removeFirst();
+        }
     }
 
     // ------------------------------------------------------------------ 评估
@@ -149,6 +166,9 @@ public final class AlertEngine {
                 M.d(th.get("disk"), 0), "%", now, sustain, activeAlerts, seenKeys, "");
 
         boolean alertAll = M.b(th.get("alert_all_services"), false);
+        double backlogTh = M.d(th.get("port_backlog"), 0);
+        double portSustain = M.d(th.get("port_sustain_seconds"), 15);
+        double portGap = Math.max(0, M.d(th.get("port_gap_seconds"), 30));
         for (Map<String, Object> s : services) {
             boolean watched = M.b(s.get("watched"), false);
             boolean systemSvc = M.b(s.get("system"), false);
@@ -182,8 +202,103 @@ public final class AlertEngine {
             // 实例数偏离期望：比阈值更早发现「20 个里悄悄挂了 2 个」
             int expected = M.i(s.get("expected_instances"), 0);
             if (expected > 0) {
-                checkCount(k("svc:" + id + ":count"), label, count, expected, now,
+                checkCount(k("svc:" + id + ":count"), label, "实例数", count, expected, now,
                         M.d(th.get("instance_sustain_seconds"), 15), activeAlerts, seenKeys);
+            }
+
+            // 监控端口白名单：非空时，端口维度的判定（消失 / 积压 / 端口数）只看这些端口。
+            // 空集合 = 该服务的全部监听端口 —— 和没有这个功能之前的行为一致
+            Set<Integer> watchPorts = portSet(s.get("watch_ports"));
+            Set<Integer> allPorts = portSet(s.get("ports"));
+
+            // 监听端口数偏离期望：pid 少一个但进程还在（线程池没退出、端口没释放）时，
+            // 实例数看不出来，端口数会先掉。口径跟着监控端口走，否则「只盯 8080」时数字对不上
+            int expectedPorts = M.i(s.get("expected_ports"), 0);
+            if (expectedPorts > 0) {
+                Set<Integer> counted = new LinkedHashSet<>(allPorts);
+                if (!watchPorts.isEmpty()) {
+                    counted.retainAll(watchPorts);
+                }
+                checkCount(k("svc:" + id + ":portcount"), label, "监听端口数",
+                        counted.size(),
+                        expectedPorts, now, M.d(th.get("instance_sustain_seconds"), 15),
+                        activeAlerts, seenKeys);
+            }
+
+            // 端口积压：LISTEN 队列里未被 accept 的连接数。
+            // 进程 CPU 可能只有 5%，但连接已经排满 —— 这是「活着但处理不过来」的早期信号
+            if (backlogTh > 0) {
+                int worst = 0;
+                int worstPort = 0;
+                List<Object> ps = M.asList(s.get("port_stats"));
+                if (ps != null) {
+                    for (Object o : ps) {
+                        Map<String, Object> st = M.asMap(o);
+                        if (st == null) {
+                            continue;
+                        }
+                        int b = M.i(st.get("backlog"), 0);
+                        int port = M.i(st.get("port"), 0);
+                        // 配了监控端口就只看这些端口：别的端口积压不归这条规则管
+                        if (!watchPorts.isEmpty() && !watchPorts.contains(port)) {
+                            continue;
+                        }
+                        if (b > worst) {
+                            worst = b;
+                            worstPort = port;
+                        }
+                    }
+                }
+                check(k("svc:" + id + ":backlog"), label + " 端口积压", worst, backlogTh,
+                        " 个连接", now, portSustain, activeAlerts, seenKeys,
+                        worstPort > 0 ? "端口 " + worstPort : "");
+            }
+
+            // 实例级阈值：按「哪一项显式配过」逐项判（cpu_own / mem_own / backlog_own）。
+            // 只配了积压的实例，CPU 阈值虽然是服务级回退值，也不能按实例再报一条
+            List<Object> instList = M.asList(s.get("instances"));
+            if (instList != null) {
+                for (Object o : instList) {
+                    Map<String, Object> inst = M.asMap(o);
+                    if (inst == null) {
+                        continue;
+                    }
+                    String iid = M.s(inst.get("id"), "");
+                    Map<String, Object> ith = M.asMap(inst.get("thresholds"));
+                    if (iid.isEmpty() || ith == null) {
+                        continue;
+                    }
+                    String portLbl = "端口 " + M.s(inst.get("port"), "?");
+                    String shared = M.b(inst.get("shared"), false)
+                            ? "多进程共享该端口，数值为合计" : "";
+                    if (M.b(inst.get("cpu_own"), false)) {
+                        double iCpuTh = M.d(ith.get("cpu"), 0);
+                        if (iCpuTh > 0) {
+                            check(k("svc:" + id + "@" + iid + ":cpu"), label + " " + portLbl + " CPU",
+                                    M.d(inst.get("cpu"), 0), iCpuTh, "%", now, sustain,
+                                    activeAlerts, seenKeys, shared);
+                        }
+                    }
+                    if (M.b(inst.get("mem_own"), false)) {
+                        double iMemTh = M.d(ith.get("mem_mb"), 0);
+                        if (iMemTh > 0) {
+                            check(k("svc:" + id + "@" + iid + ":mem"), label + " " + portLbl + " 内存",
+                                    M.d(inst.get("mem_mb"), 0), iMemTh, "MB", now, sustain,
+                                    activeAlerts, seenKeys, shared);
+                        }
+                    }
+                    // 实例级积压：只有用户显式写了 backlog 才判。否则会退回全局 port_backlog，
+                    // 和上面对整个服务的积压告警说的是同一件事，只是多了一条
+                    if (M.b(inst.get("backlog_own"), false)) {
+                        double iBlTh = M.d(ith.get("backlog"), 0);
+                        if (iBlTh > 0) {
+                            check(k("svc:" + id + "@" + iid + ":backlog"),
+                                    label + " " + portLbl + " 端口积压",
+                                    M.i(inst.get("backlog"), 0), iBlTh, " 个连接",
+                                    now, portSustain, activeAlerts, seenKeys, shared);
+                        }
+                    }
+                }
             }
         }
 
@@ -196,20 +311,48 @@ public final class AlertEngine {
             boolean watched = M.b(s.get("watched"), false);
             Life prev = life.get(id);
             Set<Integer> prevPids = prev == null ? Collections.<Integer>emptySet() : prev.pids();
+            Set<Integer> prevPorts = prev == null ? Collections.<Integer>emptySet() : prev.ports();
             boolean wasWatched = prev != null && prev.watched();
             Set<Integer> nowPids = pidSet(s.get("pids"));
+            Set<Integer> nowPorts = portSet(s.get("ports"));
+            // 监控端口白名单：只在白名单内的端口上判「消失」，白名单外的不吵
+            Set<Integer> scopePorts = portSet(s.get("watch_ports"));
             if (watched && wasWatched) {
-                Set<Integer> created = new LinkedHashSet<>(nowPids);
-                created.removeAll(prevPids);
-                Set<Integer> gone = new LinkedHashSet<>(prevPids);
-                gone.removeAll(nowPids);
-                if (!created.isEmpty() && !gone.isEmpty() && allowLife(id, now)) {
-                    emit(k("life:" + id), "info", label + " 可能已重启",
-                            "新实例 " + created.size() + " 个、退出 " + gone.size() + " 个",
-                            created.size(), 0, muted, now);
+                Set<Integer> prevScoped = new LinkedHashSet<>(prevPorts);
+                Set<Integer> nowScoped = new LinkedHashSet<>(nowPorts);
+                if (!scopePorts.isEmpty()) {
+                    prevScoped.retainAll(scopePorts);
+                    nowScoped.retainAll(scopePorts);
+                }
+                Set<Integer> gonePorts = new LinkedHashSet<>(prevScoped);
+                gonePorts.removeAll(nowScoped);
+                // 端口消失比 pid 变化更接近事实：进程可能还在，但已经不再对外提供服务
+                for (Integer p : gonePorts) {
+                    checkPortGone(id, label, p, now, portGap, activeAlerts, seenKeys);
+                }
+                for (Integer p : nowPorts) {
+                    String key = k("svc:" + id + ":port:" + p + ":gone");
+                    portGoneSince.remove(key);
+                    if (active.remove(key) != null) {
+                        emit(key, "ok", label + " 端口 " + p,
+                                label + " 端口 " + p + " 恢复监听", p, p, muted, now);
+                    }
+                }
+                // 端口没变（或本来就没有端口）时，才用 pid 差集判断重启；
+                // 端口变了说明是实例增减，再报「可能已重启」只会误导
+                if (gonePorts.isEmpty()) {
+                    Set<Integer> created = new LinkedHashSet<>(nowPids);
+                    created.removeAll(prevPids);
+                    Set<Integer> gone = new LinkedHashSet<>(prevPids);
+                    gone.removeAll(nowPids);
+                    if (!created.isEmpty() && !gone.isEmpty() && allowLife(id, now)) {
+                        emit(k("life:" + id), "info", label + " 可能已重启",
+                                "新实例 " + created.size() + " 个、退出 " + gone.size() + " 个",
+                                created.size(), 0, muted, now);
+                    }
                 }
             }
-            life.put(id, new Life(nowPids, watched, label));
+            life.put(id, new Life(nowPids, nowPorts, watched, label));
         }
 
         // 整个服务消失（最后一个实例也退出）时上面的循环看不到它，需要单独判断
@@ -234,6 +377,7 @@ public final class AlertEngine {
                 active.remove(key);
                 aboveSince.remove(key);
                 notifyAt.remove(key);
+                portGoneSince.remove(key);
             }
         }
         return activeAlerts;
@@ -280,12 +424,13 @@ public final class AlertEngine {
     }
 
     /**
-     * 实例数判定：与阈值不同，这里要判「不等于」而不是「大于」，且恢复条件是回到期望值。
+     * 数量类判定（实例数 / 监听端口数）：与阈值不同，这里要判「不等于」而不是「大于」，
+     * 且恢复条件是回到期望值。
      *
      * <p>防抖单独一套（{@code instance_sustain_seconds}）：发布滚动重启的十几秒里实例数
      * 一定会短暂变少，用 CPU 那套 4 秒防抖会每天产出一堆误报。
      */
-    private void checkCount(String key, String label, int count, int expected,
+    private void checkCount(String key, String label, String what, int count, int expected,
                             double now, double sustain,
                             List<Map<String, Object>> activeAlerts, Set<String> seenKeys) {
         seenKeys.add(key);
@@ -293,8 +438,8 @@ public final class AlertEngine {
             aboveSince.remove(key);
             if (active.remove(key) != null) {
                 suppressed.remove(key);
-                emit(key, "ok", label + " 实例数",
-                        label + " 实例数已恢复（" + count + " 个）",
+                emit(key, "ok", label + " " + what,
+                        label + " " + what + "已恢复（" + count + " 个）",
                         count, expected, muted, now);
             }
             return;
@@ -306,7 +451,7 @@ public final class AlertEngine {
         boolean missing = count < expected;
         // 一个不剩，或者少于一半：这两种情况基本就是服务挂了，直接 critical
         String level = count == 0 || count * 2 <= expected ? "critical" : "warn";
-        String title = label + (missing ? " 实例不足" : " 实例数超出");
+        String title = label + (missing ? " " + what + "不足" : " " + what + "超出");
         String msg = title + "：" + count + " 个，期望 " + expected + " 个（"
                 + (missing ? "缺 " + (expected - count) : "多 " + (count - expected)) + " 个）";
         activeAlerts.add(M.of(
@@ -354,6 +499,60 @@ public final class AlertEngine {
         return out;
     }
 
+    private static Set<Integer> portSet(Object raw) {
+        Set<Integer> out = new LinkedHashSet<>();
+        List<Object> list = M.asList(raw);
+        if (list != null) {
+            for (Object o : list) {
+                int p = (int) M.l(o, 0);
+                if (p > 0) {
+                    out.add(p);
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 端口从「在监听」变为「消失」：持续 {@code gap} 秒才报。
+     *
+     * <p>不复用 {@link #check}：那边判的是「数值超过阈值」，这里判的是「状态一直没回来」，
+     * 恢复条件也不同（重新 LISTEN，而不是数值回落）。
+     */
+    private void checkPortGone(String id, String label, int port, double now, double gap,
+                               List<Map<String, Object>> activeAlerts, Set<String> seenKeys) {
+        String key = k("svc:" + id + ":port:" + port + ":gone");
+        seenKeys.add(key);
+        double since = portGoneSince.computeIfAbsent(key, x -> now);
+        double missing = now - since;
+        if (missing < gap) {
+            return;
+        }
+        boolean isNew = !active.containsKey(key);
+        String title = label + " 端口 " + port + " 已停止监听";
+        String msg = title + "：" + duration(missing) + "内没有新的 LISTEN，"
+                + "进程可能已退出或绑定失败";
+        activeAlerts.add(M.of(
+                "key", key, "host", host, "title", title, "level", "warn",
+                "value", Math.round(missing), "threshold", gap,
+                "message", msg, "ts", now, "muted", muted));
+        double last = notifyAt.getOrDefault(key, 0.0);
+        if (isNew || now - last >= config.cooldown()) {
+            if (!muted) {
+                notifyAt.put(key, now);
+            }
+            alert(key, "warn", title, msg, missing, gap, muted, now);
+        }
+        active.put(key, "warn");
+    }
+
+    private static String duration(double seconds) {
+        if (seconds >= 120) {
+            return Math.round(seconds / 60) + " 分钟";
+        }
+        return Math.round(seconds) + " 秒";
+    }
+
     // ------------------------------------------------------------------ 事件
 
     private void alert(String key, String level, String title, String message,
@@ -375,9 +574,7 @@ public final class AlertEngine {
                 "ts", now, "time", HMS.format(Instant.ofEpochSecond((long) now)),
                 "muted", isMuted);
         events.addLast(event);
-        while (events.size() > 200) {
-            events.removeFirst();
-        }
+        trimEvents();
         return event;
     }
 

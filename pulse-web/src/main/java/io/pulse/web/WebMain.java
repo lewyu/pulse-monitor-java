@@ -231,7 +231,9 @@ public final class WebMain {
             case "/api/config":
                 if ("POST".equals(method)) {
                     Map<String, Object> patch = Http.jsonBody(exchange);
-                    Http.sendJson(exchange, 200, CONFIG.update(patch));
+                    Map<String, Object> updated = CONFIG.update(patch);
+                    hub.refreshEventWindow();
+                    Http.sendJson(exchange, 200, updated);
                 } else {
                     Http.sendJson(exchange, 200, CONFIG.data());
                 }
