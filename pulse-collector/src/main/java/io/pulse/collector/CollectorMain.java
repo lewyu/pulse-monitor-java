@@ -90,6 +90,10 @@ public final class CollectorMain {
         System.out.printf("[pulse-collector] 采集源=%s 核心=%d 间隔=%.1fs%s%n",
                 engine.sourceKind(), Runtime.getRuntime().availableProcessors(), interval,
                 pushTo == null ? " （独立模式）" : " -> " + pushTo);
+        String pageSize = engine.pageSizeReport();
+        if (!pageSize.isEmpty()) {
+            System.out.println("[pulse-collector] " + pageSize);
+        }
         if (agentPort > 0) {
             System.out.printf("[pulse-collector] 本机诊断端点 http://%s:%d/snapshot%n", agentHost, agentPort);
         }

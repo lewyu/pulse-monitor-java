@@ -789,7 +789,7 @@ Web 顶栏会出现主机下拉，`/api/health` 的 `host_list` 也能看到全�
 | 主机名唯一 | 多机时 `(host, key)` 是主键，两台都叫 `localhost` / `unknown-host` 会互相覆盖 | 启动加 `--host-name web-01`，或 unit 的 `ExecStart` 加同名参数 |
 | 口令 | 默认 `--host 0.0.0.0` 且 `PULSE_TOKEN` 为空，面板和 `/api/config`（能改阈值、加静音）对全网开放 | 设 `PULSE_TOKEN`，或 `--host 127.0.0.1` + Nginx 反代；采集器 `8778` 同理，只放行内网 |
 | 权限 | 端口 / exe 路径靠 `/proc/<pid>/fd` 与 `exe` 软链 | root 运行，或 systemd 里 `AmbientCapabilities=CAP_SYS_PTRACE`（`deploy/pulse-collector.service` 已带） |
-| 页大小 | ARM 服务器（RHEL / 麒麟 / aarch64）常见 64K 页，按 4K 算 RSS 会让内存少 16 倍 | 已从 `/proc/self` 反推页大小，无需配置；升级后确认内存列与 `ps` 量级一致 |
+| 页大小 | ARM 服务器（RHEL / 麒麟 / aarch64）常见 64K 页，按 4K 算 RSS 会让内存少 16 倍 | 已改为直接问 JVM（`Unsafe.pageSize()`），拿不到才从 `/proc/self` 反推；启动日志打印 `page_size=...`，与 `ps` 量级不一致时会打「自检异常」 |
 | 端口扫描权限 | 非 root 读不到其他账户进程的 fd，实例身份会不完整 | 看顶栏「端口不全」徽标或 `system.port_coverage`；按上面的权限项处理 |
 
 ## 故障排查
@@ -818,7 +818,9 @@ Web 顶栏会出现主机下拉，`/api/health` 的 `host_list` 也能看到全�
 | `./start-linux.sh` 报 `bad interpreter ... ^M` | 脚本被 Windows 换行污染，见「Linux 部署前检查清单」 |
 | 两台机器的服务在面板里只剩一台 | 主机名撞了（都叫 `unknown-host` / `localhost`）：`/api/hosts` 看 `host_list`，用 `--host-name` 区分 |
 | 改了阈值重启后没保存 | `config.json` 目录对运行账户不可写，日志里有「配置写入失败」 |
-| 内存数值比 `ps` 小一截 | 旧版本在 64K 页内核上按 4K 换算；升级后启动时自动探测页大小 |
+| 内存数值比 `ps` 小一截 | 先看采集器启动日志的 `page_size=`：64K 页内核上应为 65536。旧版本反推页大小时要求两次读数严格整除，RSS 变动一页就会静默回退 4K，内存正好少 16 倍；现已改用 `Unsafe.pageSize()` 并带启动自检 |
+| 内存数值比 `-Xmx` 小很多 | 正常：`mem_mb` 是 RSS（已驻留物理页），`-Xmx` 只是保留的虚拟地址空间，堆页要写入才提交，G1 空闲时还会归还 OS |
+| 实例内存小于服务总内存 | 正常：实例只由「有监听端口」的进程组成，无端口的 worker / 子进程只计入服务汇总 |
 
 ## 开发与回归
 

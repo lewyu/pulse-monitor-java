@@ -586,7 +586,10 @@ public final class Hub {
                     ts,
                     M.d(system.get("cpu"), 0),
                     mem == null ? 0 : M.d(mem.get("percent"), 0),
-                    (net == null ? 0 : M.d(net.get("recv_rate"), 0)) / 1024.0};
+                    (net == null ? 0 : M.d(net.get("recv_rate"), 0)) / 1024.0,
+                    // 第 5 列是上行：面板要画两条线。老版本存的历史点只有 4 列，
+                    // 前端按长度兜底成 0，不需要迁移。
+                    (net == null ? 0 : M.d(net.get("sent_rate"), 0)) / 1024.0};
             // 整机曲线也按主机分开存，否则两台机器的点会插进同一条线
             Deque<double[]> dq = serviceHistory.computeIfAbsent(histKey(host, SYSTEM_KEY),
                     k -> new ArrayDeque<>(180));

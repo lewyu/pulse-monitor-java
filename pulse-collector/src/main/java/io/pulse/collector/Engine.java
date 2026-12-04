@@ -70,6 +70,15 @@ public final class Engine {
         return hostName;
     }
 
+    /**
+     * Linux 页大小自检结果，启动时打一行；Windows 返回空串。
+     *
+     * <p>内存列的口径全押在页大小上，错了会整体差 16 倍却毫无征兆，所以让采集器自己报一次。
+     */
+    public String pageSizeReport() {
+        return source instanceof LinuxProcessSource ? LinuxProcessSource.pageSizeReport() : "";
+    }
+
     public void setInterval(double seconds) {
         this.interval = Math.max(0.5, Math.min(10, seconds));
     }

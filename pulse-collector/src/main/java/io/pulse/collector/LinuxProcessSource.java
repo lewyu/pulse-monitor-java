@@ -3,6 +3,7 @@ package io.pulse.collector;
 import io.pulse.core.M;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -20,7 +21,7 @@ public final class LinuxProcessSource implements ProcessSource {
     private static final double CLK_TCK = 100.0;
     /**
      * 页大小不能写死。aarch64 的 RHEL / CentOS / 麒麟默认 64K 页，按 4K 算会让 RSS 少算 16 倍，
-     * 内存阈值永远不触发。这里用 /proc/self 的 rss 页数与 VmRSS 反推真实页大小。
+     * 内存阈值永远不触发。优先问 JVM，拿不到才用 /proc/self 反推。
      */
     private static final long PAGE_SIZE = pageSize();
 
@@ -140,35 +141,107 @@ public final class LinuxProcessSource implements ProcessSource {
         }
     }
 
-    /** /proc/<pid>/stat 的 rss 是「页数」，用自身的 rss 页数与 VmRSS(kB) 反推页大小。 */
+    /**
+     * 页大小（字节）。
+     *
+     * <p>旧实现用「stat 页数」和「VmRSS(kB)」两次读反推，要求两者严格整除。可两次读不是原子的，
+     * RSS 只要变动一页，商就不是 2 的幂，被校验否掉后静默落到 4096 兜底——在 64K 页内核上
+     * 内存整体少算 16 倍，且没有任何日志。现在先问 JVM（{@code Unsafe.pageSize()}），
+     * 反推只作兜底，并允许 ±10% 误差后取最近的 2 的幂。
+     */
     private static long pageSize() {
+        Long exact = unsafePageSize();
+        return exact != null ? exact : inferredPageSize();
+    }
+
+    /** JVM 自己知道页大小，不用猜。Java 8 起 {@code Unsafe.pageSize()} 一直可用。 */
+    private static Long unsafePageSize() {
         try {
-            String stat = M.readString(Paths.get("/proc/self/stat"), StandardCharsets.UTF_8);
-            int open = stat.indexOf('(');
-            int close = stat.lastIndexOf(')');
-            if (open < 0 || close < 0) {
-                return 4096;
+            Class<?> unsafe = Class.forName("sun.misc.Unsafe");
+            Field field = unsafe.getDeclaredField("theUnsafe");
+            field.setAccessible(true);
+            int size = (Integer) unsafe.getMethod("pageSize").invoke(field.get(null));
+            if (isPageSize(size)) {
+                return (long) size;
             }
-            String[] rest = stat.substring(close + 2).trim().split("\\s+");
-            long pages = Long.parseLong(rest[21]);
-            long kb = 0;
-            for (String line : LinuxProbe.readLines("/proc/self/status")) {
-                if (line.startsWith("VmRSS:")) {
-                    kb = Long.parseLong(line.substring(6).trim().split("\\s+")[0]);
-                    break;
-                }
+        } catch (Throwable ignored) {
+            // 没有 Unsafe 或方法被裁掉：退回反推
+        }
+        return null;
+    }
+
+    /** 反推兜底：两次读数不可能严格对齐，按 ±10% 容忍后取最近的 2 的幂。 */
+    private static long inferredPageSize() {
+        return pickPageSize(rssPagesOfSelf(), vmRssKbOfSelf());
+    }
+
+    /** 纯函数，便于离线验证：给定 rss 页数与 VmRSS(kB)，判断内核页大小。 */
+    static long pickPageSize(long pages, long kb) {
+        if (pages <= 0 || kb <= 0) {
+            return 4096;
+        }
+        double guess = kb * 1024.0 / pages;
+        for (long size : new long[]{4096, 16384, 65536}) {
+            if (guess >= size * 0.9 && guess <= size * 1.1) {
+                return size;
             }
-            if (pages > 0 && kb > 0) {
-                long size = kb * 1024 / pages;
-                // 只接受 4K~64K 的 2 的幂，避免脏数据把口径带偏
-                if (size >= 4096 && size <= 65536 && (size & (size - 1)) == 0) {
-                    return size;
-                }
-            }
-        } catch (RuntimeException | IOException e) {
-            // 读不到就按最常见的 4K 处理
         }
         return 4096;
+    }
+
+    private static boolean isPageSize(long size) {
+        return size >= 4096 && size <= 65536 && (size & (size - 1)) == 0;
+    }
+
+    /** /proc/self/stat 里的 rss 页数（第 24 个字段，去掉 comm 后是 rest[21]）。 */
+    private static long rssPagesOfSelf() {
+        try {
+            String stat = M.readString(Paths.get("/proc/self/stat"), StandardCharsets.UTF_8);
+            int close = stat.lastIndexOf(')');
+            if (close < 0) {
+                return 0;
+            }
+            String[] rest = stat.substring(close + 2).trim().split("\\s+");
+            return Long.parseLong(rest[21]);
+        } catch (RuntimeException | IOException e) {
+            return 0;
+        }
+    }
+
+    private static long vmRssKbOfSelf() {
+        for (String line : LinuxProbe.readLines("/proc/self/status")) {
+            if (line.startsWith("VmRSS:")) {
+                try {
+                    return Long.parseLong(line.substring(6).trim().split("\\s+")[0]);
+                } catch (RuntimeException e) {
+                    return 0;
+                }
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * 启动自检：用「stat 页数 × 页大小」算自己的 RSS，和 /proc/self/status 的 VmRSS 对一下。
+     *
+     * <p>两条路径算的是同一个数，差得离谱就说明页大小口径错了，内存列会整体偏大/偏小。
+     * 与其等用户去和 ps 比，不如启动时自己喊一声。
+     */
+    static String pageSizeReport() {
+        String head = "page_size=" + PAGE_SIZE;
+        long pages = rssPagesOfSelf();
+        long kb = vmRssKbOfSelf();
+        if (pages <= 0 || kb <= 0) {
+            return head;
+        }
+        double mineKb = pages * (double) PAGE_SIZE / 1024.0;
+        double ratio = mineKb / kb;
+        if (ratio >= 0.67 && ratio <= 1.5) {
+            return head;
+        }
+        return String.format("%s 自检异常：stat×页大小=%.1fMB，VmRSS=%.1fMB（%.1f 倍），"
+                        + "内存列会偏%s，请把这条日志一起上报",
+                head, mineKb / 1024.0, kb / 1024.0, ratio, ratio < 1 ? "小" : "大");
     }
 
     private static double bootTime() {

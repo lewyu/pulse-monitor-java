@@ -91,7 +91,8 @@
     },
     // 每个主机的告警事件游标（事件 id 在每台机器上各自从 1 开始）
     seen: {},
-    hist: { cpu: [], mem: [], net: [] },
+    // net = 下行（recv），netUp = 上行（sent）；两条线各画各的，长度始终一致
+    hist: { cpu: [], mem: [], net: [], netUp: [] },
     detailName: null,
     detailHost: null,
     detailTimer: null,
@@ -200,9 +201,25 @@
     return '';
   };
 
-  const palette = () => (document.documentElement.dataset.theme === 'dark'
-    ? { cpu: '#818cf8', mem: '#2dd4bf', net: '#60a5fa', grid: 'rgba(255,255,255,.07)', text: '#75819a', axis: 'rgba(255,255,255,.12)' }
-    : { cpu: '#6366f1', mem: '#0d9488', net: '#2563eb', grid: 'rgba(16,24,40,.07)', text: '#8a94a8', axis: 'rgba(16,24,40,.1)' });
+  /** 读主题里的颜色变量：曲线和卡片图标用同一个值，改了 --ok / --accent 两边一起变。 */
+  const cssColor = (name, fallback) => {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return v || fallback;
+  };
+
+  const palette = () => {
+    const dark = document.documentElement.dataset.theme === 'dark';
+    return {
+      cpu: dark ? '#818cf8' : '#6366f1',
+      mem: dark ? '#2dd4bf' : '#0d9488',
+      // 网络两条线跟着卡片上的 ↓ / ↑ 图标走：↓ 用 --ok，↑ 用 --accent
+      netDown: cssColor('--ok', dark ? '#34d399' : '#0f9d63'),
+      netUp: cssColor('--accent', dark ? '#818cf8' : '#4f46e5'),
+      grid: dark ? 'rgba(255,255,255,.07)' : 'rgba(16,24,40,.07)',
+      text: dark ? '#75819a' : '#8a94a8',
+      axis: dark ? 'rgba(255,255,255,.12)' : 'rgba(16,24,40,.1)',
+    };
+  };
 
   // ---------------------------------------------------------------- 主题
   function applyTheme(theme) {
@@ -234,13 +251,20 @@
     return { ctx, w, h };
   }
 
-  function drawSpark(canvas, data, color, forceMax) {
+  /**
+   * 迷你折线。extra 是可选第二条线 { data, color }：共用同一条纵轴，
+   * 只给第一条铺渐变面积，第二条只描线，避免两层半透明叠在一起发浑。
+   */
+  function drawSpark(canvas, data, color, forceMax, extra) {
     if (!canvas) return;
     const { ctx, w, h } = prepCanvas(canvas);
     if (!data || data.length < 2) return;
     const p = palette();
-    const maxV = forceMax || Math.max(10, ...data) * 1.2;
+    const extraData = extra && extra.data && extra.data.length > 1 ? extra.data : null;
+    const peak = extraData ? Math.max(...data, ...extraData) : Math.max(...data);
+    const maxV = forceMax || Math.max(10, peak) * 1.2;
     const pad = 2;
+    const xOf = (i, len) => pad + (i * (w - pad * 2)) / (len - 1);
     const stepX = (w - pad * 2) / (data.length - 1);
     const y = (v) => h - pad - (Math.min(Math.max(v, 0), maxV) / maxV) * (h - pad * 2);
 
@@ -276,6 +300,22 @@
     ctx.lineJoin = 'round';
     ctx.stroke();
 
+    if (extraData) {
+      ctx.beginPath();
+      extraData.forEach((v, i) => {
+        const px = xOf(i, extraData.length);
+        const py = y(v);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      });
+      ctx.strokeStyle = extra.color;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(xOf(extraData.length - 1, extraData.length), y(extraData[extraData.length - 1]), 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = extra.color;
+      ctx.fill();
+    }
+
     ctx.beginPath();
     ctx.arc(pad + (data.length - 1) * stepX, y(data[data.length - 1]), 2.4, 0, Math.PI * 2);
     ctx.fillStyle = color;
@@ -292,7 +332,7 @@
     const p = palette();
     drawSpark($('sparkCpu'), state.hist.cpu, p.cpu, 100);
     drawSpark($('sparkMem'), state.hist.mem, p.mem, 100);
-    drawSpark($('sparkNet'), state.hist.net, p.net);
+    drawSpark($('sparkNet'), state.hist.net, p.netDown, 0, { data: state.hist.netUp, color: p.netUp });
   }
 
   // ---------------------------------------------------------------- 概览
@@ -338,7 +378,8 @@
     state.hist.cpu.push(sys.cpu);
     state.hist.mem.push(sys.mem.percent);
     state.hist.net.push(sys.net.recv_rate / 1024);
-    ['cpu', 'mem', 'net'].forEach((k) => { if (state.hist[k].length > 90) state.hist[k].shift(); });
+    state.hist.netUp.push(sys.net.sent_rate / 1024);
+    ['cpu', 'mem', 'net', 'netUp'].forEach((k) => { if (state.hist[k].length > 90) state.hist[k].shift(); });
     drawAllSparks();
 
     const strip = $('coresStrip');
@@ -2869,6 +2910,8 @@
       state.hist.cpu = h.points.map((p) => p[1]);
       state.hist.mem = h.points.map((p) => p[2]);
       state.hist.net = h.points.map((p) => p[3]);
+      // 升级前的历史点只有 4 列，没有上行；用 0 补齐，别让两条线错位
+      state.hist.netUp = h.points.map((p) => (p.length > 4 ? p[4] : 0));
       drawAllSparks();
     } catch (_) { /* ignore */ }
   }
