@@ -1,5 +1,5 @@
 {
-  "interval": 1,
+  "interval": 2,
   "cooldown": 60,
   "event_limit": 500,
   "thresholds": {
@@ -32,8 +32,6 @@
     {
       "name": "java",
       "ports": [
-        122,
-        1230,
         8777,
         18488
       ]

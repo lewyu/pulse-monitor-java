@@ -94,7 +94,8 @@ public final class WebMain {
             engine.setExclude(config.exclude());
         }
         final Engine engineRef = engine;
-        hub = new Hub(config, sse, engine == null ? null : engine::processes);
+        hub = new Hub(config, sse, engine == null ? null : engine::processes,
+                engine == null ? null : engine.hostName());
 
         HttpServer server = HttpServer.create(new InetSocketAddress(host, port), 128);
         server.setExecutor(Executors.newFixedThreadPool(16, r -> {
@@ -300,6 +301,10 @@ public final class WebMain {
             Http.error(exchange, 400, "key 不能为空");
             return;
         }
+        // host 为空时 snapshot() 会退回 activeHost；activeHost 可能在这之后又被下一帧改掉。
+        // 用快照里实际命中的主机名固定住后续明细查询，否则会出现「A 的服务 + B 的进程」。
+        Map<String, Object> hostInfo = M.asMap(snap.get("host"));
+        String resolvedHost = M.s(hostInfo == null ? null : hostInfo.get("name"), host);
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> services = (List<Map<String, Object>>) snap.get("services");
         Map<String, Object> svc = services.stream()
@@ -309,8 +314,9 @@ public final class WebMain {
             Http.error(exchange, 404, "未找到该服务");
             return;
         }
+        Hub.Detail detail = hub.detail(resolvedHost, M.s(svc.get("key"), key));
         Http.sendJson(exchange, 200, M.of("service", svc,
-                "processes", hub.processes(host, M.s(svc.get("key"), key))));
+                "processes", detail.processes(), "process_error", detail.error()));
     }
 
     /** 监控名单支持三种寻址：key（最稳定）、match 正则（批量纳入）、name（旧格式）。 */

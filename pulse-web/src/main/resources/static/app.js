@@ -93,6 +93,7 @@
     seen: {},
     hist: { cpu: [], mem: [], net: [] },
     detailName: null,
+    detailHost: null,
     detailTimer: null,
     detailBuilt: false,
   };
@@ -580,6 +581,7 @@
         }));
       } else {
         const detail = await api(withHost(`/api/service?key=${encodeURIComponent(key)}`));
+        if (detail.process_error) throw new Error(detail.process_error);
         rows = detail.processes || [];
       }
       if (!ref.instTr) return; // 拉取途中被收起了
@@ -1007,10 +1009,15 @@
     state.orderKey = '';
     const tbody = $('svcBody');
     if (!tbody) return;
-    if (!tbody.querySelector('.placeholder')) {
+    const label = text || '正在切换主机…';
+    const placeholder = tbody.querySelector('.placeholder');
+    if (placeholder) {
+      // 连续切主机时沿用旧占位行，但文案必须跟着当前目标改
+      placeholder.firstElementChild.textContent = label;
+    } else {
       const tr = document.createElement('tr');
       tr.className = 'placeholder';
-      tr.innerHTML = `<td colspan="8" class="empty">${esc(text || '正在切换主机…')}</td>`;
+      tr.innerHTML = `<td colspan="8" class="empty">${esc(label)}</td>`;
       tbody.appendChild(tr);
     }
   }
@@ -1369,6 +1376,18 @@
       return;
     }
     const last = state.seen[host] || 0;
+    if (maxId < last) {
+      // Web / 采集器重启后事件编号会从 1 重新开始。旧游标比新编号大时，
+      // 不重置就会把之后所有新告警都当成历史吞掉；这里只补弹最新一条，
+      // 不重放整段历史，避免重启后突然刷屏。
+      state.seen[host] = maxId;
+      const newest = events[events.length - 1];
+      if (newest && !newest.muted) {
+        showToast(newest);
+        browserNotify(newest);
+      }
+      return;
+    }
     const fresh = events.filter((e) => e.id > last);
     if (!fresh.length) return;
     state.seen[host] = maxId;
@@ -2340,6 +2359,8 @@
 
   async function openDetail(id, label) {
     state.detailName = id;
+    // 固定住打开时的机器；即使 state.host 暂时为空，也用当前快照主机兜底
+    state.detailHost = state.host || (state.snap && state.snap.host && state.snap.host.name) || null;
     $('detailTitle').textContent = label || id;
     state.detailBuilt = false;
     buildDetail(id);
@@ -2355,12 +2376,17 @@
 
   async function refreshDetail(initial) {
     const id = state.detailName;
+    const host = state.detailHost;
     if (!id) return;
     try {
+      const hostQ = host ? `&host=${encodeURIComponent(host)}` : '';
       const [detail, hist] = await Promise.all([
-        api(withHost(`/api/service?key=${encodeURIComponent(id)}`)),
-        api(withHost(`/api/history?key=${encodeURIComponent(id)}&limit=180`)),
+        api(`/api/service?key=${encodeURIComponent(id)}${hostQ}`),
+        api(`/api/history?key=${encodeURIComponent(id)}&limit=180${hostQ}`),
       ]);
+      // 同一个服务 key 可能同时存在于多台机器：请求返回时已经切了主机/换了详情，
+      // 旧响应必须丢弃，否则 B 的弹窗会显示 A 的进程和曲线。
+      if (state.detailName !== id || state.detailHost !== host) return;
       const svc = detail.service;
       setText($('dCount'), svc.expected_instances > 0
         ? `${svc.count} / ${svc.expected_instances}` : String(svc.count));
@@ -2383,7 +2409,8 @@
       cmdEl.hidden = !svc.cmd;
       setText(cmdEl, svc.cmd ? `启动命令：${svc.cmd}` : '');
 
-      const rows = detail.processes.map((p) => `
+      const procErr = detail.process_error || '';
+      const rows = (detail.processes || []).map((p) => `
         <tr>
           <td>${p.pid}</td>
           <td>${(p.cpu || 0).toFixed(1)}%</td>
@@ -2393,7 +2420,10 @@
           <td class="dim">${fmtStart(p.started)}</td>
           <td>${(p.ports || []).length ? p.ports.map((x) => `<span class="tag">${x}</span>`).join(' ') : '<span class="dim">—</span>'}</td>
         </tr>`).join('');
-      $('detailProcs').innerHTML = rows || '<tr><td colspan="7" class="empty">进程已退出</td></tr>';
+      // 空数组有两种含义：进程真的没了，或回连采集器失败。后者必须给出可操作的原因
+      $('detailProcs').innerHTML = procErr
+        ? `<tr><td colspan="7" class="empty">无法读取进程明细：${esc(procErr)}</td></tr>`
+        : rows || '<tr><td colspan="7" class="empty">进程已退出</td></tr>';
 
       detailPoints = hist.points || [];
       // 走势与阈值口径保持一致：max 模式画峰值，sum 模式画合计；
@@ -2616,6 +2646,7 @@
     if (el.id === 'detailModal') {
       clearInterval(state.detailTimer);
       state.detailName = null;
+      state.detailHost = null;
       state.detailBuilt = false;
     }
   }
@@ -2809,19 +2840,31 @@
   }
 
   let refreshing = false;
+  let refreshQueued = false;
   async function scheduleRefresh() {
-    if (refreshing) return;
+    // 切主机时如果正好有一次旧刷新在途，直接 return 会让新主机永远等不到刷新
+    // （离线主机没有 SSE 帧），所以排队，等当前请求结束后再补一次。
+    if (refreshing) { refreshQueued = true; return; }
     refreshing = true;
     try {
       const snap = await api(withHost('/api/snapshot'));
       render(snap);
     } catch (_) { /* 采集器可能还没出第一份数据 */ }
-    finally { refreshing = false; }
+    finally {
+      refreshing = false;
+      if (refreshQueued) {
+        refreshQueued = false;
+        scheduleRefresh();
+      }
+    }
   }
 
   async function seedHistory() {
+    const host = state.host;
     try {
       const h = await api(withHost('/api/history?name=__system__&limit=90'));
+      // 请求期间又切了主机：旧主机的曲线不能盖到新主机上
+      if (host !== state.host) return;
       if (!h.points || h.points.length < 2) return;
       state.hist.cpu = h.points.map((p) => p[1]);
       state.hist.mem = h.points.map((p) => p[2]);

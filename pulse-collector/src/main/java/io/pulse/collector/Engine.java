@@ -65,6 +65,11 @@ public final class Engine {
         this.bootSeconds = System.currentTimeMillis() / 1000.0 - probe.uptimeSeconds();
     }
 
+    /** (host, key) 的主键，Web 用它判断哪台机器是内嵌采集器。 */
+    public String hostName() {
+        return hostName;
+    }
+
     public void setInterval(double seconds) {
         this.interval = Math.max(0.5, Math.min(10, seconds));
     }

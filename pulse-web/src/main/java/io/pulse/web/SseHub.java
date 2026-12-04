@@ -23,6 +23,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class SseHub {
 
+    /** 心跳帧只有一份，不必每次新分配。 */
+    private static final byte[] PING = ": ping\n\n".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] RETRY = "retry: 2000\n\n".getBytes(StandardCharsets.UTF_8);
+
     private final List<Client> clients = new CopyOnWriteArrayList<>();
     private final ScheduledExecutorService heartbeat = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "pulse-sse-hb");
@@ -48,15 +52,13 @@ public final class SseHub {
         Client client = new Client(exchange);
         clients.add(client);
         client.start();
-        try {
-            client.queue.put("retry: 2000\n\n");
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+        client.offer(RETRY);
     }
 
     public void broadcast(String json) {
-        String frame = "data: " + json + "\n\n";
+        // 所有客户端收到的字节完全一样：只在这里编码一次，不再让每个 Client 各自 getBytes。
+        // 一帧 160KB、300 个页面时，重复编码本身就是 39ms/帧的纯浪费。
+        byte[] frame = ("data: " + json + "\n\n").getBytes(StandardCharsets.UTF_8);
         for (Client c : clients) {
             c.offer(frame);
         }
@@ -64,7 +66,7 @@ public final class SseHub {
 
     private void ping() {
         for (Client c : clients) {
-            c.offer(": ping\n\n");
+            c.offer(PING);
         }
     }
 
@@ -78,7 +80,7 @@ public final class SseHub {
 
     private final class Client implements Runnable {
         private final HttpExchange exchange;
-        private final BlockingQueue<String> queue = new ArrayBlockingQueue<>(4);
+        private final BlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(4);
         private final AtomicBoolean closed = new AtomicBoolean();
         private Thread thread;
 
@@ -92,7 +94,7 @@ public final class SseHub {
             thread.start();
         }
 
-        void offer(String frame) {
+        void offer(byte[] frame) {
             if (closed.get()) {
                 return;
             }
@@ -107,9 +109,9 @@ public final class SseHub {
             OutputStream os = exchange.getResponseBody();
             try {
                 while (!closed.get()) {
-                    String frame = queue.poll(2, TimeUnit.SECONDS);
+                    byte[] frame = queue.poll(2, TimeUnit.SECONDS);
                     if (frame != null) {
-                        os.write(frame.getBytes(StandardCharsets.UTF_8));
+                        os.write(frame);
                         os.flush();
                     }
                 }

@@ -62,8 +62,29 @@ public final class Hub {
         }
     }
 
+    /** 明细来源：进程列表 + 失败原因。空列表且 error 为空才是真的「进程已退出」。 */
+    public static final class Detail {
+        private final List<Map<String, Object>> processes;
+        private final String error;
+
+        public Detail(List<Map<String, Object>> processes, String error) {
+            this.processes = processes == null ? Collections.<Map<String, Object>>emptyList() : processes;
+            this.error = error == null ? "" : error;
+        }
+
+        public List<Map<String, Object>> processes() {
+            return processes;
+        }
+
+        public String error() {
+            return error;
+        }
+    }
+
     private final Config config;
     private final SseHub sse;
+    /** 内嵌采集器的主机名；null 表示纯 Web 模式。 */
+    private final String localHost;
     private final Map<String, Ingested> hosts = new ConcurrentHashMap<>();
     /** 每台机器一个告警引擎：告警状态、重启检测、静音补报都按主机隔离。 */
     private final Map<String, AlertEngine> engines = new ConcurrentHashMap<>();
@@ -85,9 +106,14 @@ public final class Hub {
     }
 
     public Hub(Config config, SseHub sse, DetailProvider detailProvider) {
+        this(config, sse, detailProvider, null);
+    }
+
+    public Hub(Config config, SseHub sse, DetailProvider detailProvider, String localHost) {
         this.config = config;
         this.sse = sse;
         this.detailProvider = detailProvider;
+        this.localHost = localHost;
     }
 
     /** 每台机器独立一个引擎：同名服务不会互相挤掉告警状态与重启检测基线。 */
@@ -633,16 +659,32 @@ public final class Hub {
 
     /** 进程明细：内嵌模式直接取内存，分离模式回连采集器的 /detail。入参是服务 key。 */
     public List<Map<String, Object>> processes(String serviceKey) {
-        return processes(null, serviceKey);
+        return detail(null, serviceKey).processes();
     }
 
     public List<Map<String, Object>> processes(String host, String serviceKey) {
-        if (detailProvider != null) {
-            return detailProvider.processes(serviceKey);
-        }
+        return detail(host, serviceKey).processes();
+    }
+
+    /**
+     * 进程明细按目标主机路由。
+     *
+     * <p>内嵌模式下 Web 自带 detailProvider，但它只代表本机；查看另一台采集器时必须
+     * 回连那台机器的 /detail，否则同名服务会张冠李戴，不同名服务则直接变成空列表，
+     * 前端误显示成「进程已退出」。
+     */
+    public Detail detail(String host, String serviceKey) {
         Ingested in = ingestOf(host);
-        if (in == null || in.agentBase() == null) {
-            return Collections.emptyList();
+        if (in == null) {
+            return new Detail(Collections.<Map<String, Object>>emptyList(), "主机暂无数据");
+        }
+        String target = hostNameOf(in);
+        if (detailProvider != null && (localHost == null || localHost.equals(target))) {
+            return new Detail(detailProvider.processes(serviceKey), "");
+        }
+        if (in.agentBase() == null) {
+            return new Detail(Collections.<Map<String, Object>>emptyList(),
+                    "该主机未开启诊断端点（--agent-port 0）");
         }
         try {
             String url = in.agentBase() + "/detail?key="
@@ -659,9 +701,15 @@ public final class Hub {
                     }
                 }
             }
-            return out;
-        } catch (IOException e) {
-            return Collections.emptyList();
+            return new Detail(out, "");
+        } catch (IOException | RuntimeException e) {
+            return new Detail(Collections.<Map<String, Object>>emptyList(),
+                    "无法连接采集器 " + in.agentBase());
         }
+    }
+
+    private static String hostNameOf(Ingested in) {
+        Map<String, Object> host = M.asMap(in.snapshot().get("host"));
+        return host == null ? "" : M.s(host.get("name"), "");
     }
 }
